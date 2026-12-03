@@ -84,6 +84,11 @@
 //! - `tls-ring`: Use ring as the crypto backend for TLS
 //! - `tls-aws-lc`: Use AWS-LC as the crypto backend for TLS
 //!
+//! Libraries can enable `tls` alone and leave the backend to the application, which
+//! either enables a backend feature or installs a process-level
+//! `CryptoProvider`. Without either one, building the default TLS configuration
+//! fails at runtime. See the `crypto` module for how the provider is selected.
+//!
 //! ## Example Patterns
 //!
 //! Chateau is particularly well-suited for:
@@ -98,6 +103,8 @@ use std::{fmt, pin::Pin};
 
 #[cfg(feature = "client")]
 pub mod client;
+#[cfg(feature = "tls")]
+pub mod crypto;
 #[cfg(feature = "codec")]
 pub mod framed;
 #[cfg(feature = "happy_eyeballs")]
@@ -110,14 +117,6 @@ pub mod rt;
 pub mod server;
 pub mod services;
 pub mod stream;
-
-#[cfg(all(
-    feature = "tls",
-    not(any(feature = "tls-ring", feature = "tls-aws-lc"))
-))]
-compile_error!(
-    "The 'tls' feature requires a backend, enable 'tls-ring' or 'tls-aws-lc' to select a backend"
-);
 
 #[allow(dead_code)]
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -281,19 +280,8 @@ pub(crate) mod fixtures {
 
     #[cfg(feature = "tls")]
     pub(crate) fn tls_install_default() {
-        #[cfg(feature = "tls-ring")]
-        {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        }
-
-        #[cfg(all(feature = "tls-aws-lc", not(feature = "tls-ring")))]
-        {
-            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        }
-
-        #[cfg(not(any(feature = "tls-aws-lc", feature = "tls-ring")))]
-        {
-            panic!("No TLS backend enabled, please enable one of `tls-ring` or `tls-aws-lc`");
-        }
+        let provider = crate::crypto::crypto_provider()
+            .expect("No TLS backend enabled, please enable one of `tls-ring` or `tls-aws-lc`");
+        let _ = rustls::crypto::CryptoProvider::clone(&provider).install_default();
     }
 }

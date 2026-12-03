@@ -108,6 +108,10 @@ pub enum TlsConnectionError<E> {
     /// The TLS feature is disabled, but TLS was requested.
     #[error("TLS is not enabled, can't connect to https")]
     TlsDisabled,
+
+    /// The default TLS configuration could not be built.
+    #[error(transparent)]
+    Config(crate::client::TlsConfigError),
 }
 
 mod oneshot {
