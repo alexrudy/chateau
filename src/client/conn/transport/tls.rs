@@ -1,14 +1,17 @@
 //! Wrap a transport with TLS
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use rustls::ClientConfig as TlsClientConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
 
 use super::{TlsConnectionError, Transport};
 use crate::client::conn::stream::tls::TlsStream;
+use crate::client::{TlsConfigError, try_default_tls_config};
 use crate::info::HasConnectionInfo;
 
 /// Wrapper around a transport which adds TLS encryption when connecting
@@ -73,7 +76,7 @@ where
     }
 
     fn call(&mut self, req: &R) -> Self::Future {
-        let config = self.config.clone();
+        let config = LazyConfig::ready(self.config.clone());
         let host = self.host.clone();
         let future = self.transport.connect(req);
 
@@ -131,22 +134,88 @@ impl<R> TlsRequest<R> {
     }
 }
 
+/// A TLS configuration which is either provided up front, or built from the
+/// default when first needed.
+#[derive(Debug, Clone)]
+struct LazyConfig(Arc<OnceLock<Arc<TlsClientConfig>>>);
+
+impl LazyConfig {
+    fn ready(config: Arc<TlsClientConfig>) -> Self {
+        Self(Arc::new(OnceLock::from(config)))
+    }
+
+    fn deferred() -> Self {
+        Self(Arc::new(OnceLock::new()))
+    }
+
+    fn get(&self) -> Option<&Arc<TlsClientConfig>> {
+        self.0.get()
+    }
+
+    /// Get the configuration, building it on this thread if necessary.
+    fn load(&self) -> Result<&Arc<TlsClientConfig>, TlsConfigError> {
+        if let Some(config) = self.0.get() {
+            return Ok(config);
+        }
+
+        let config = Arc::new(try_default_tls_config()?);
+        Ok(self.0.get_or_init(|| config))
+    }
+
+    /// Build the configuration on tokio's blocking pool.
+    fn spawn_load(
+        &self,
+        runtime: &Handle,
+    ) -> JoinHandle<Result<Arc<TlsClientConfig>, TlsConfigError>> {
+        let this = self.clone();
+        runtime.spawn_blocking(move || this.load().cloned())
+    }
+}
+
 /// Transport via TLS
 #[derive(Debug, Clone)]
 pub struct TlsTransport<T> {
     transport: T,
-    config: Arc<TlsClientConfig>,
+    config: LazyConfig,
 }
 
 impl<T> TlsTransport<T> {
     /// Create a new `TlsTransport`
     pub fn new(transport: T, config: Arc<TlsClientConfig>) -> Self {
-        Self { transport, config }
+        Self {
+            transport,
+            config: LazyConfig::ready(config),
+        }
+    }
+
+    /// Create a new `TlsTransport` using the default TLS configuration.
+    ///
+    /// The configuration is not built here. It is built when a TLS connection is
+    /// first made, on tokio's blocking pool, then reused by this transport and
+    /// its clones. Reading it first with [`TlsTransport::config`] builds it on
+    /// the calling thread instead. A failure to build it is returned from the
+    /// connection attempt as [`TlsConnectionError::Config`], and the next attempt
+    /// tries again.
+    pub fn with_default_config(transport: T) -> Self {
+        Self {
+            transport,
+            config: LazyConfig::deferred(),
+        }
     }
 
     /// Returns the inner transport and the TLS configuration.
+    ///
+    /// # Panics
+    ///
+    /// See [`TlsTransport::config`].
     pub fn into_parts(self) -> (T, Arc<TlsClientConfig>) {
-        (self.transport, self.config)
+        let config = self.config().clone();
+        (self.transport, config)
+    }
+
+    /// Returns the inner transport, without building a TLS configuration.
+    pub fn into_transport(self) -> T {
+        self.transport
     }
 
     /// Returns a reference to the inner transport.
@@ -159,9 +228,15 @@ impl<T> TlsTransport<T> {
         &mut self.transport
     }
 
-    /// Returns a reference to the TLS configuration.
+    /// Returns a reference to the TLS configuration, building the default
+    /// configuration if it has not been built yet.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the transport was created with [`TlsTransport::with_default_config`]
+    /// and the default configuration can't be built.
     pub fn config(&self) -> &Arc<TlsClientConfig> {
-        &self.config
+        self.config.load().unwrap_or_else(|error| panic!("{error}"))
     }
 }
 
@@ -186,8 +261,8 @@ where
             return future::TlsConnectionFuture::error(TlsConnectionError::NoDomain);
         };
 
-        let future = self.transport.connect(req);
         let config = self.config.clone();
+        let future = self.transport.connect(req);
 
         future::TlsConnectionFuture::new(future, config, host)
     }
@@ -199,7 +274,7 @@ pub mod future {
     use std::fmt;
     use std::future::Future;
     use std::sync::Arc;
-    use std::task::{Context, Poll};
+    use std::task::{Context, Poll, ready};
 
     use pin_project::pin_project;
     use tokio::io::{AsyncRead, AsyncWrite};
@@ -217,7 +292,14 @@ pub mod future {
         Connecting {
             #[pin]
             future: T::Future,
-            config: Arc<TlsClientConfig>,
+            config: LazyConfig,
+            domain: String,
+        },
+
+        LoadingConfig {
+            load: JoinHandle<Result<Arc<TlsClientConfig>, TlsConfigError>>,
+            // Taken when the load completes.
+            stream: Option<T::IO>,
             domain: String,
         },
 
@@ -239,6 +321,7 @@ pub mod future {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
                 State::Connecting { .. } => f.debug_struct("Connecting").finish(),
+                State::LoadingConfig { .. } => f.debug_struct("LoadingConfig").finish(),
                 State::Handshake { .. } => f.debug_struct("Handshake").finish(),
                 State::Error { .. } => f.debug_struct("Error").finish(),
                 State::Invalid => f.debug_struct("Invalid").finish(),
@@ -262,7 +345,7 @@ pub mod future {
     where
         T: Transport<A>,
     {
-        pub(super) fn new(future: T::Future, config: Arc<TlsClientConfig>, domain: String) -> Self {
+        pub(super) fn new(future: T::Future, config: LazyConfig, domain: String) -> Self {
             Self {
                 state: State::Connecting {
                     future,
@@ -304,9 +387,27 @@ pub mod future {
                                 .span
                                 .get_or_insert_with(|| tracing::trace_span!("tls"))
                                 .enter();
-                            tracing::trace!("Transport connected. TLS handshake starting");
-                            let stream = TlsStream::new(stream, domain, config.clone());
-                            this.state.set(State::Handshake { stream });
+                            tracing::trace!("Transport connected");
+                            let domain = std::mem::take(domain);
+
+                            // Without a tokio runtime there is no blocking pool,
+                            // so the configuration is built right here.
+                            let next = match (config.get(), Handle::try_current()) {
+                                (None, Ok(runtime)) => State::LoadingConfig {
+                                    load: config.spawn_load(&runtime),
+                                    stream: Some(stream),
+                                    domain,
+                                },
+                                _ => match config.load() {
+                                    Ok(config) => State::Handshake {
+                                        stream: TlsStream::new(stream, &domain, config.clone()),
+                                    },
+                                    Err(error) => State::Error {
+                                        error: TlsConnectionError::Config(error),
+                                    },
+                                },
+                            };
+                            this.state.set(next);
                         }
                         Poll::Ready(Err(e)) => {
                             tracing::trace!(?e, "Transport connection error");
@@ -315,6 +416,33 @@ pub mod future {
                         }
                         Poll::Pending => return Poll::Pending,
                     },
+                    StateProject::LoadingConfig {
+                        load,
+                        stream,
+                        domain,
+                    } => {
+                        let config = match ready!(Pin::new(load).poll(cx)) {
+                            Ok(result) => result,
+                            Err(error) if error.is_panic() => {
+                                std::panic::resume_unwind(error.into_panic())
+                            }
+                            Err(_) => Err(TlsConfigError::Cancelled),
+                        };
+
+                        let next = match config {
+                            Ok(config) => {
+                                let stream =
+                                    stream.take().expect("stream is present while loading");
+                                State::Handshake {
+                                    stream: TlsStream::new(stream, domain, config),
+                                }
+                            }
+                            Err(error) => State::Error {
+                                error: TlsConnectionError::Config(error),
+                            },
+                        };
+                        this.state.set(next);
+                    }
                     StateProject::Handshake { stream } => {
                         let _guard = this
                             .span
@@ -359,5 +487,56 @@ pub mod future {
     }
 }
 
-#[cfg(test)]
-mod test {}
+#[cfg(all(test, feature = "duplex"))]
+mod test {
+    use super::*;
+    use crate::client::conn::transport::duplex::DuplexTransport;
+    use crate::stream::duplex::DuplexClient;
+
+    #[test]
+    fn default_config_is_built_on_first_use() {
+        let (client, _incoming): (DuplexClient, _) = crate::stream::duplex::pair();
+        let transport = TlsTransport::with_default_config(DuplexTransport::new(1024, client));
+        let clone = transport.clone();
+        assert!(transport.config.get().is_none());
+
+        #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+        {
+            let config = transport.config().clone();
+            assert!(Arc::ptr_eq(&config, clone.config()));
+        }
+
+        let _ = clone.into_transport();
+    }
+
+    /// Connect with the default config to a server which immediately hangs up.
+    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+    async fn connect_loads_config() {
+        use futures::StreamExt as _;
+        use tower::Service as _;
+
+        let (client, mut incoming) = crate::stream::duplex::pair();
+        let mut transport = TlsTransport::with_default_config(DuplexTransport::new(1024, client));
+
+        let connect = transport.call(TlsRequest::new(&(), Some("example.com".into())));
+        let (result, ()) = tokio::join!(connect, async {
+            drop(incoming.next().await);
+        });
+
+        assert!(matches!(result, Err(TlsConnectionError::Handshake(_))));
+        assert!(transport.config.get().is_some());
+    }
+
+    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+    #[test]
+    fn config_loads_on_any_runtime() {
+        for mut builder in [
+            tokio::runtime::Builder::new_current_thread(),
+            tokio::runtime::Builder::new_multi_thread(),
+        ] {
+            let runtime = builder.enable_all().build().unwrap();
+            runtime.block_on(connect_loads_config());
+            runtime.block_on(tokio::task::LocalSet::new().run_until(connect_loads_config()));
+        }
+    }
+}

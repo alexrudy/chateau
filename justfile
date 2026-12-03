@@ -53,11 +53,11 @@ cargo-hack-args := "--target-dir target/hack/"
 
 [private]
 check-hack-each:
-    cargo +{{ rust }} hack check {{ cargo-hack-args }} --each-feature --skip tls
+    cargo +{{ rust }} hack check {{ cargo-hack-args }} --each-feature
 
 [private]
 check-hack-powerset:
-    cargo +{{ rust }} hack check {{ cargo-hack-args }} --feature-powerset --skip docs,tls,tls-aws-lc
+    cargo +{{ rust }} hack check {{ cargo-hack-args }} --feature-powerset --skip docs,tls-aws-lc
 
 [private]
 check-hack-tests: (check-hack-targets "tests")
