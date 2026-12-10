@@ -316,6 +316,8 @@ where
     #[pin]
     finished: notify::Notified,
     connection: notify::Sender,
+
+    accept: bool,
 }
 
 impl<A, P, S, R, E, F> GracefulShutdown<A, P, S, R, E, F>
@@ -336,6 +338,7 @@ where
             shutdown: tx,
             finished: rx2.into_future(),
             connection: tx2,
+            accept: true,
         }
     }
 }
@@ -366,14 +369,16 @@ where
         // This loop means that we will greedily accept available connections
         // from `poll_once` until it returns `Poll::Pending` or Ok(None).
         loop {
-            // Check the shutdown signal before accepting a connection.
-            match this.signal.as_mut().poll(cx) {
-                Poll::Ready(()) => {
-                    debug!("received shutdown signal");
-                    this.shutdown.send();
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Pending => {}
+            // Check the shutdown signal before accepting a connection. The signal
+            // must not be polled again once it has resolved.
+            if *this.accept && this.signal.as_mut().poll(cx).is_ready() {
+                debug!("received shutdown signal");
+                // tells connections to start shutting down
+                this.shutdown.send();
+                // closes our copy of the connection sender
+                this.connection.send();
+                // stops accepting new connections
+                *this.accept = false;
             }
 
             // If all connections have been closed, we definitely don't want to poll
@@ -382,6 +387,11 @@ where
                 Poll::Ready(()) => {
                     debug!("all connections closed");
                     return Poll::Ready(Ok(()));
+                }
+                Poll::Pending if !*this.accept => {
+                    // we don't want to accept new connections,
+                    // so just return pending from poll on this.finished
+                    return Poll::Pending;
                 }
                 Poll::Pending => {}
             }
