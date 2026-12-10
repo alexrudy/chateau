@@ -41,6 +41,24 @@
 //! to provide some other concurrency-limiting middleware, like
 //! `tower::limit::concurrency::ConcurrencyLimitLayer` to set the maximum number
 //! of simultaneously processed requests.
+//!
+//! # Service errors
+//!
+//! A codec has no generic way to say that a request failed, so no response is
+//! written when the service returns an error. What happens next depends on how
+//! responses are matched to requests.
+//!
+//! On a multiplexed connection, the error is logged and the connection keeps
+//! serving other requests. The transport may be shared by many peers (e.g. a
+//! UDP socket), so one failed request must not close it. The sender of the
+//! failed request gets no reply, and should use a timeout.
+//!
+//! On a pipelined connection, skipping a response would cause the client to
+//! match later responses to the wrong requests, so the connection is closed:
+//! responses already being written are flushed, other in-flight requests are
+//! dropped, and the connection resolves to the error.
+//!
+//! To tell the client about a failure, have the service return it as a response.
 
 use std::fmt;
 use std::pin::Pin;
@@ -126,6 +144,10 @@ where
         }
     }
 
+    fn is_ordered(&self) -> bool {
+        matches!(self, PendingTasks::Ordered(_))
+    }
+
     fn len(&self) -> usize {
         match self {
             PendingTasks::Ordered(pending) => pending.len(),
@@ -164,6 +186,9 @@ where
     #[pin]
     tasks: PendingTasks<S::Future>,
     cancelled: bool,
+    /// An error from the service on a pipelined connection, held while the
+    /// connection closes.
+    failed: Option<S::Error>,
 }
 
 impl<S, F, Req> FramedConnection<S, F, Req>
@@ -179,6 +204,7 @@ where
             framed_send_ready: false,
             tasks: PendingTasks::new(multiplex),
             cancelled: false,
+            failed: None,
         }
     }
 
@@ -262,29 +288,6 @@ impl<S, F, Req> FramedConnection<S, F, Req>
 where
     S: tower::Service<Req>,
     S::Error: fmt::Display,
-{
-    fn poll_tasks(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<S::Response>, S::Error>> {
-        loop {
-            match ready!(self.as_mut().project().tasks.try_poll_next(cx)) {
-                Some(Ok(response)) => {
-                    return Ok(Some(response)).into();
-                }
-                Some(Err(error)) => {
-                    warn!("Task encountered an unhandled error: {error}");
-                }
-                None => return Ok(None).into(),
-            }
-        }
-    }
-}
-
-impl<S, F, Req> FramedConnection<S, F, Req>
-where
-    S: tower::Service<Req>,
-    S::Error: fmt::Display,
     F: Sink<S::Response, Error = S::Error>,
 {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
@@ -295,8 +298,17 @@ where
                 *this.framed_send_ready = true;
             }
 
-            let message = match ready!(self.as_mut().poll_tasks(cx))? {
-                Some(message) => message,
+            let message = match ready!(self.as_mut().project().tasks.try_poll_next(cx)) {
+                Some(Ok(message)) => message,
+                Some(Err(error)) if self.tasks.is_ordered() => {
+                    warn!("Service error, closing pipelined connection: {error}");
+                    *self.as_mut().project().failed = Some(error);
+                    return Ok(()).into();
+                }
+                Some(Err(error)) => {
+                    warn!("Service error, no response sent: {error}");
+                    continue;
+                }
                 None => {
                     return Ok(()).into();
                 }
@@ -329,6 +341,16 @@ where
                 debug!("Write error: {error}");
                 return Err(error).into();
             };
+
+            // After a service error on a pipelined connection, flush what has been written, close, and
+            // report the error. No more requests are read or responses written.
+            if self.failed.is_some() {
+                if let Err(error) = ready!(self.as_mut().poll_shutdown(cx)) {
+                    debug!("Shutdown error: {error}");
+                }
+                let error = self.project().failed.take().expect("checked above");
+                return Err(error).into();
+            }
 
             // Read and start new tasks only if we are still running.
             if !self.cancelled {
@@ -367,5 +389,77 @@ where
                 return Poll::Pending;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio_util::codec::{LinesCodec, LinesCodecError};
+
+    use super::*;
+
+    /// Echo each line, except for `fail`, which returns an error.
+    async fn echo_or_fail(line: String) -> Result<String, LinesCodecError> {
+        if line == "fail" {
+            return Err(io::Error::other("request failed").into());
+        }
+        Ok(line)
+    }
+
+    /// Serve `input` on a single connection, returning everything written back
+    /// before the connection closed, along with the connection's result.
+    ///
+    /// With `hang_up`, the client closes its side after sending the input.
+    /// Otherwise the connection has to close on its own.
+    async fn serve(
+        input: &str,
+        multiplex: bool,
+        hang_up: bool,
+    ) -> (String, Result<(), LinesCodecError>) {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let connection = FramedConnection::framed(
+            tower::service_fn(echo_or_fail),
+            server,
+            LinesCodec::new(),
+            multiplex,
+        );
+
+        client.write_all(input.as_bytes()).await.unwrap();
+        if hang_up {
+            client.shutdown().await.unwrap();
+        }
+
+        let mut output = String::new();
+        let exchange = async {
+            // The connection is dropped when it resolves, closing the stream.
+            tokio::join!(connection, client.read_to_string(&mut output))
+        };
+        let (result, read) = tokio::time::timeout(Duration::from_secs(1), exchange)
+            .await
+            .expect("connection should close");
+        read.unwrap();
+
+        (output, result)
+    }
+
+    #[tokio::test]
+    async fn service_error_closes_pipelined_connection() {
+        let (output, result) = serve("first\nfail\nthird\n", false, false).await;
+
+        // The response before the failure is delivered, but nothing after it,
+        // since it would be read as the response to the failed request.
+        assert_eq!(output, "first\n");
+        assert!(result.unwrap_err().to_string().contains("request failed"));
+    }
+
+    #[tokio::test]
+    async fn service_error_keeps_multiplexed_connection_open() {
+        let (output, result) = serve("first\nfail\nthird\n", true, true).await;
+
+        assert_eq!(output, "first\nthird\n");
+        assert!(result.is_ok());
     }
 }
