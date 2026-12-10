@@ -188,21 +188,104 @@ where
                 Poll::Pending => {}
             };
 
-            if let Some(shutdown) = this.shutdown.as_mut().as_pin_mut() {
-                match shutdown.poll(cx) {
-                    Poll::Ready(()) => {
-                        debug!("connection received shutdown signal");
-                        this.conn
-                            .as_mut()
-                            .project()
-                            .conn
-                            .inner_pin_mut()
-                            .graceful_shutdown();
-                        this.shutdown.take();
-                    }
-                    Poll::Pending => return Poll::Pending,
+            // Once the shutdown signal has been handled, only the connection
+            // is left to wait on, and polling it above registered the waker.
+            let Some(shutdown) = this.shutdown.as_mut().as_pin_mut() else {
+                return Poll::Pending;
+            };
+
+            match shutdown.poll(cx) {
+                Poll::Ready(()) => {
+                    debug!("connection received shutdown signal");
+                    this.conn
+                        .as_mut()
+                        .project()
+                        .conn
+                        .inner_pin_mut()
+                        .graceful_shutdown();
+                    // Loop to poll the connection again, so it can act on the shutdown.
+                    this.shutdown.set(None);
                 }
+                Poll::Pending => return Poll::Pending,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::task::Waker;
+
+    use tracing::Instrument as _;
+
+    use super::*;
+
+    /// A connection which stays busy until `done` is set, even after
+    /// being asked to shut down gracefully.
+    #[derive(Debug, Default)]
+    struct BusyConnection {
+        polls: usize,
+        shutdowns: usize,
+        done: bool,
+    }
+
+    impl Future for BusyConnection {
+        type Output = Result<(), Infallible>;
+
+        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            self.polls += 1;
+            // Fail, rather than hang the test, if the driver spins.
+            assert!(self.polls < 10, "driver is busy-looping on the connection");
+            if self.done {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl Connection for BusyConnection {
+        fn graceful_shutdown(mut self: Pin<&mut Self>) {
+            self.shutdowns += 1;
+        }
+    }
+
+    #[test]
+    fn graceful_shutdown_of_busy_connection_yields() {
+        let (mut shutdown_tx, shutdown_rx) = notify::channel();
+        let (finished_tx, _finished_rx) = notify::channel();
+        let mut driver = Box::pin(GracefulConnectionDriver::new(
+            BusyConnection::default().instrument(Span::none()),
+            shutdown_rx,
+            finished_tx,
+            Span::none(),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert!(driver.as_mut().poll(&mut cx).is_pending());
+
+        shutdown_tx.send();
+        assert!(driver.as_mut().poll(&mut cx).is_pending());
+        let conn = driver.conn.conn.inner();
+        assert_eq!(conn.shutdowns, 1);
+        // The connection is polled again so it can act on the shutdown.
+        assert_eq!(conn.polls, 3);
+
+        // Later wakeups poll the connection once, without repeating the shutdown.
+        assert!(driver.as_mut().poll(&mut cx).is_pending());
+        let conn = driver.conn.conn.inner();
+        assert_eq!(conn.shutdowns, 1);
+        assert_eq!(conn.polls, 4);
+
+        driver
+            .as_mut()
+            .project()
+            .conn
+            .project()
+            .conn
+            .inner_pin_mut()
+            .done = true;
+        assert!(driver.as_mut().poll(&mut cx).is_ready());
     }
 }
