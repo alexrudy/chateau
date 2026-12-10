@@ -517,7 +517,7 @@ impl<M> PermitTx<'_, M> {
     fn send(self, message: M, waker: Waker) {
         if let Some(mut inner) = self.channel.pending.try_lock() {
             *inner = Some((message, waker));
-            self.channel.ready.store(true, Ordering::Release);
+            self.channel.occupied.store(true, Ordering::Release);
         } else {
             panic!("SendQueue locked, but we hold a permit");
         }
@@ -544,7 +544,7 @@ impl<'a, M> Drop for PermitRx<'a, M> {
 }
 
 struct SendQueue<M> {
-    ready: AtomicBool,
+    occupied: AtomicBool,
     notify: AtomicWaker,
     pending: Mutex<Option<(M, Waker)>>,
     tx: tokio::sync::mpsc::UnboundedSender<Waker>,
@@ -555,7 +555,7 @@ impl<M> SendQueue<M> {
     fn new() -> Self {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
-            ready: AtomicBool::new(true),
+            occupied: AtomicBool::new(false),
             notify: AtomicWaker::new(),
             pending: Mutex::new(None),
             tx,
@@ -568,14 +568,14 @@ impl<M> SendQueue<M> {
     }
 
     fn try_reserve(&self) -> Option<PermitTx<'_, M>> {
-        if self.ready.load(Ordering::Acquire) {
+        if !self.occupied.load(Ordering::Acquire) {
             return Some(PermitTx { channel: self });
         }
         None
     }
 
     fn poll_reserve(&self, cx: &mut Context<'_>) -> Poll<PermitTx<'_, M>> {
-        if self.ready.load(Ordering::Acquire) {
+        if !self.occupied.load(Ordering::Acquire) {
             return Poll::Ready(PermitTx { channel: self });
         }
 
@@ -586,7 +586,7 @@ impl<M> SendQueue<M> {
     }
 
     fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.ready.load(Ordering::Relaxed) {
+        if self.occupied.load(Ordering::Relaxed) {
             return Poll::Ready(());
         }
 
@@ -597,14 +597,14 @@ impl<M> SendQueue<M> {
     }
 
     fn poll_message<'q>(&'q self, cx: &mut Context<'_>) -> Poll<PermitRx<'q, M>> {
-        if !self.ready.load(Ordering::Relaxed) {
+        if !self.occupied.load(Ordering::Relaxed) {
             self.notify.register(cx.waker());
             Poll::Pending
         } else if let Some(mut inner) = self.pending.try_lock() {
             let (message, waker) = inner
                 .take()
                 .expect("pending item and ready not synchronized");
-            self.ready.store(false, Ordering::Release);
+            self.occupied.store(false, Ordering::Release);
             Poll::Ready(PermitRx {
                 item: Some((message, waker)),
                 pending: inner,
@@ -1321,5 +1321,20 @@ mod tests {
 
         let result = future.try_enqueue_request();
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_driver_wait_for_message() {
+        let codec = MockCodec::new();
+
+        let waker = Waker::noop();
+        let conn = FramedConnection::<_, TestRequest, TestResponse>::new(codec);
+        let mut driver = std::pin::pin!(conn.driver().into_future());
+        assert!(
+            driver
+                .as_mut()
+                .poll(&mut Context::from_waker(waker))
+                .is_pending()
+        );
     }
 }
