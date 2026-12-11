@@ -9,6 +9,7 @@ use tracing::Span;
 use tracing::debug;
 use tracing::instrument::Instrumented;
 
+use crate::BoxFuture;
 use crate::notify;
 use crate::private::Sealed;
 use crate::rt::Executor;
@@ -141,6 +142,7 @@ pub struct GracefulConnectionDriver<C, E> {
     conn: ConnectionDriver<C, E>,
     #[pin]
     shutdown: Option<notify::Notified>,
+    cancel: BoxFuture<'static, ()>,
     finished: notify::Sender,
     span: Span,
 }
@@ -155,12 +157,14 @@ impl<C, E> GracefulConnectionDriver<C, E> {
     pub(in crate::server) fn new(
         conn: C,
         shutdown: notify::Receiver,
+        cancel: notify::Cancellation,
         finished: notify::Sender,
         span: Span,
     ) -> Self {
         Self {
             conn: ConnectionDriver::new(conn),
             shutdown: Some(shutdown.into_future()),
+            cancel: cancel.into_future(),
             finished,
             span,
         }
@@ -178,6 +182,12 @@ where
         let mut this = self.project();
 
         let _guard = this.span.enter();
+
+        if this.cancel.as_mut().poll(cx).is_ready() {
+            debug!("connection cancelled");
+            // `finished` is left for drop, which closes the connection first.
+            return Poll::Ready(());
+        }
 
         loop {
             match this.conn.as_mut().poll(cx) {
@@ -255,9 +265,11 @@ mod tests {
     fn graceful_shutdown_of_busy_connection_yields() {
         let (mut shutdown_tx, shutdown_rx) = notify::channel();
         let (finished_tx, _finished_rx) = notify::channel();
+        let (_canceller, cancellation) = notify::cancellation();
         let mut driver = Box::pin(GracefulConnectionDriver::new(
             BusyConnection::default().instrument(Span::none()),
             shutdown_rx,
+            cancellation,
             finished_tx,
             Span::none(),
         ));
