@@ -557,6 +557,12 @@ pub(crate) fn connect(
                 warn!("tcp set_recv_buffer_size error: {}", e);
             }
         }
+        if config.nodelay {
+            if let Err(e) = socket.set_nodelay(true) {
+                warn!("tcp set_nodelay error: {}", e);
+            }
+        }
+
         Ok::<_, TcpConnectionError>(socket)
     })?;
 
@@ -700,5 +706,17 @@ mod test {
             *info.remote_addr(),
             SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)
         );
+    }
+
+    #[tokio::test]
+    async fn apply_no_delay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let config = TcpTransportConfig::default();
+        let stream = config
+            .connect_to_addr(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        assert!(stream.nodelay().unwrap());
     }
 }
