@@ -117,6 +117,7 @@ mod channel {
         sync::Arc,
     };
     use tokio::sync::RwLock;
+    use tracing::trace;
 
     use crate::info::TlsConnectionInfo;
 
@@ -199,12 +200,45 @@ mod channel {
                 }
             };
 
-            let tls = rx
-                .await
-                .expect("connection info was never sent and is not available");
+            if let Ok(tls) = rx.await {
+                *state = State::Received(tls.clone());
+                Some(tls)
+            } else {
+                trace!("tls info sender gone");
+                *state = State::Empty;
+                None
+            }
+        }
+    }
 
-            *state = State::Received(tls.clone());
-            Some(tls)
+    #[cfg(test)]
+    mod tests {
+        use futures::FutureExt;
+
+        use super::*;
+        use crate::fixtures;
+
+        #[test]
+        fn send_info() {
+            let (_, server) = fixtures::tls_handshake();
+
+            let info = super::TlsConnectionInfo::server(&server);
+
+            let (mut tx, rx) = channel();
+            tx.send(info);
+
+            assert!(
+                rx.recv().now_or_never().unwrap().is_some(),
+                "Tls info recieved"
+            );
+        }
+
+        #[test]
+        fn no_info() {
+            let (tx, rx) = channel();
+            drop(tx);
+
+            assert!(rx.recv().now_or_never().unwrap().is_none(), "Tls info gone");
         }
     }
 }
