@@ -50,7 +50,7 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, Waker, ready};
+use std::task::{Context, Poll, Wake, Waker, ready};
 
 use futures::{Sink, SinkExt, Stream, StreamExt as _, task::AtomicWaker, task::noop_waker};
 use parking_lot::{ArcMutexGuard, Mutex, MutexGuard, RawMutex};
@@ -586,7 +586,7 @@ impl<M> SendQueue<M> {
     }
 
     fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.occupied.load(Ordering::Relaxed) {
+        if !self.occupied.load(Ordering::Relaxed) {
             return Poll::Ready(());
         }
 
@@ -615,11 +615,38 @@ impl<M> SendQueue<M> {
     }
 }
 
+/// Tasks waiting to read from the connection.
+///
+/// The I/O only remembers the last waker it was polled with. Response futures
+/// share the codec, so they poll it with a waker for this set, which wakes all
+/// of them. That way a future which completes or is dropped can't take the only
+/// wakeup with it.
+#[derive(Default)]
+struct ReadWaiters(Mutex<Vec<Waker>>);
+
+impl ReadWaiters {
+    fn register(&self, waker: &Waker) {
+        let mut waiters = self.0.lock();
+        if !waiters.iter().any(|waiter| waiter.will_wake(waker)) {
+            waiters.push(waker.clone());
+        }
+    }
+}
+
+impl Wake for ReadWaiters {
+    fn wake(self: Arc<Self>) {
+        // Release the lock before waking, in case a waker polls immediately.
+        let waiters = std::mem::take(&mut *self.0.lock());
+        waiters.into_iter().for_each(Waker::wake);
+    }
+}
+
 struct InnerProtocol<C, Req, Res>
 where
     Res: Tagged,
 {
     inbox: Inbox<Res>,
+    readers: Arc<ReadWaiters>,
     send_queue: SendQueue<Req>,
     notify: AtomicWaker,
     codec: Arc<Mutex<Pin<Box<C>>>>,
@@ -798,6 +825,11 @@ where
     }
 
     fn poll_response(&self, cx: &mut Context<'_>, tag: &Req::Tag) -> Poll<Result<Res, C::Error>> {
+        // Register before polling, so a wakeup can't slip in between.
+        self.readers.register(cx.waker());
+        let shared = Waker::from(Arc::clone(&self.readers));
+        let io_cx = &mut Context::from_waker(&shared);
+
         loop {
             trace!("poll response check inbox");
             if let Some(message) = self.inbox.check_inbox(tag) {
@@ -806,7 +838,7 @@ where
             }
 
             trace!("poll response recv");
-            match self.poll_next(cx) {
+            match self.poll_next(io_cx) {
                 Poll::Ready(Some(Ok(message))) => {
                     let tag = message.tag();
                     trace!(?tag, "Received message");
@@ -828,7 +860,7 @@ where
 
         trace!("flushing connection");
 
-        match self.poll_flush(cx) {
+        match self.poll_flush(io_cx) {
             Poll::Ready(Ok(())) => Poll::Pending,
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
@@ -913,6 +945,7 @@ where
     fn new(codec: C) -> Self {
         Self {
             inbox: Inbox::new(),
+            readers: Default::default(),
             send_queue: SendQueue::new(),
             notify: AtomicWaker::new(),
             ready: AtomicBool::new(false),
@@ -1023,7 +1056,7 @@ mod tests {
     use futures::{Sink, Stream};
     use std::collections::VecDeque;
     use std::pin::Pin;
-    use std::task::{Context, Poll, Waker};
+    use std::task::{Context, Poll, Wake, Waker};
 
     use static_assertions::assert_impl_all;
 
@@ -1083,7 +1116,6 @@ mod tests {
             }
         }
 
-        #[allow(dead_code)]
         fn add_response(&mut self, response: TestResponse) {
             self.responses.push_back(Ok(response));
         }
@@ -1336,5 +1368,279 @@ mod tests {
                 .poll(&mut Context::from_waker(waker))
                 .is_pending()
         );
+    }
+
+    #[test]
+    fn test_poll_response_out_of_order() {
+        let connection = FramedConnection::<_, TestRequest, TestResponse>::new(MockCodec::new());
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let mut future_a = connection.send(TestRequest {
+            id: 1,
+            data: "request A".to_string(),
+        });
+        let mut future_b = connection.send(TestRequest {
+            id: 2,
+            data: "request B".to_string(),
+        });
+        // The first poll of each future sends its request.
+        assert!(Pin::new(&mut future_a).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut future_b).poll(&mut cx).is_pending());
+
+        // B is answered first, and A is the one to read that response.
+        connection.inner.codec.lock().add_response(TestResponse {
+            id: 2,
+            result: "response B".to_string(),
+        });
+        assert!(Pin::new(&mut future_a).poll(&mut cx).is_pending());
+        match Pin::new(&mut future_b).poll(&mut cx) {
+            Poll::Ready(Ok(response)) => assert_eq!(response.result, "response B"),
+            other => panic!("expected response B, got {other:?}"),
+        }
+
+        connection.inner.codec.lock().add_response(TestResponse {
+            id: 1,
+            result: "response A".to_string(),
+        });
+        match Pin::new(&mut future_a).poll(&mut cx) {
+            Poll::Ready(Ok(response)) => assert_eq!(response.result, "response A"),
+            other => panic!("expected response A, got {other:?}"),
+        }
+    }
+
+    /// While a driver holds the codec, the connection is ready exactly when the
+    /// send queue has room for another request.
+    #[test]
+    fn test_poll_ready_follows_send_queue_while_codec_is_held() {
+        #[derive(Default)]
+        struct WakeFlag(AtomicBool);
+
+        impl Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let mut connection =
+            FramedConnection::<_, TestRequest, TestResponse>::new(MockCodec::new());
+        let flag = Arc::new(WakeFlag::default());
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+
+        // Stands in for a driver holding the codec.
+        let inner = Arc::clone(&connection.inner);
+        let codec = inner.codec.lock();
+
+        assert!(
+            tower::Service::poll_ready(&mut connection, &mut cx).is_ready(),
+            "should be ready while the send queue is empty"
+        );
+
+        let mut future = connection.send(TestRequest {
+            id: 1,
+            data: "test".to_string(),
+        });
+        assert!(future.try_enqueue_request().unwrap());
+        assert!(
+            tower::Service::poll_ready(&mut connection, &mut cx).is_pending(),
+            "should not be ready while the send queue is full"
+        );
+
+        // The driver sends the queued request, which makes room for another.
+        drop(codec);
+        let mut driver = connection.driver().into_future();
+        assert!(
+            Pin::new(&mut driver)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
+        assert!(flag.0.load(Ordering::SeqCst), "waiter was never woken");
+        assert!(tower::Service::poll_ready(&mut connection, &mut cx).is_ready());
+    }
+
+    /// Reproductions for #97: without a driver, the IO only remembers the waker of
+    /// the last response future which polled it.
+    mod lost_wakeup {
+        use super::*;
+        use futures::channel::mpsc;
+        use std::time::Duration;
+
+        /// A codec which, like real IO, wakes only the most recent task to poll it.
+        /// [`MockCodec`] never wakes anything, so it can't reproduce lost wakeups.
+        struct ChannelCodec(mpsc::UnboundedReceiver<Result<TestResponse, io::Error>>);
+
+        impl Sink<TestRequest> for ChannelCodec {
+            type Error = io::Error;
+
+            fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn start_send(self: Pin<&mut Self>, _: TestRequest) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl Stream for ChannelCodec {
+            type Item = Result<TestResponse, io::Error>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                self.0.poll_next_unpin(cx)
+            }
+        }
+
+        type Peer = mpsc::UnboundedSender<Result<TestResponse, io::Error>>;
+        type Connection = FramedConnection<ChannelCodec, TestRequest, TestResponse>;
+        type Response = ResponseFuture<ChannelCodec, TestRequest, TestResponse>;
+
+        fn connection() -> (Connection, Peer) {
+            let (peer, rx) = mpsc::unbounded();
+            (FramedConnection::new(ChannelCodec(rx)), peer)
+        }
+
+        fn request(id: u32) -> TestRequest {
+            TestRequest {
+                id,
+                data: "request".to_string(),
+            }
+        }
+
+        fn reply(peer: &Peer, id: u32) {
+            peer.unbounded_send(Ok(TestResponse {
+                id,
+                result: "response".to_string(),
+            }))
+            .unwrap();
+        }
+
+        /// A response future which, like a task on an executor, is only polled
+        /// again after it has been woken.
+        struct Task {
+            future: Response,
+            wake: Arc<WakeFlag>,
+        }
+
+        #[derive(Default)]
+        struct WakeFlag(AtomicBool);
+
+        impl Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl Task {
+            /// Create the task and poll it once, which sends the request.
+            fn start(connection: &Connection, id: u32) -> Self {
+                let mut task = Self {
+                    future: connection.send(request(id)),
+                    wake: Default::default(),
+                };
+                assert!(task.poll().is_pending());
+                task
+            }
+
+            fn poll(&mut self) -> Poll<io::Result<TestResponse>> {
+                let waker = Waker::from(Arc::clone(&self.wake));
+                Pin::new(&mut self.future).poll(&mut Context::from_waker(&waker))
+            }
+
+            fn take_wake(&self) -> bool {
+                self.wake.0.swap(false, Ordering::SeqCst)
+            }
+
+            /// Poll only if woken.
+            fn run_if_woken(&mut self) -> Poll<io::Result<TestResponse>> {
+                if self.take_wake() {
+                    self.poll()
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+
+        #[test]
+        fn pending_request_is_woken_after_another_completes() {
+            let (connection, peer) = connection();
+            let mut first = Task::start(&connection, 1);
+            // Replaces the first task's waker in the IO.
+            let mut second = Task::start(&connection, 2);
+
+            reply(&peer, 2);
+            assert!(matches!(
+                second.run_if_woken(),
+                Poll::Ready(Ok(TestResponse { id: 2, .. }))
+            ));
+            drop(second);
+            assert!(first.run_if_woken().is_pending());
+
+            reply(&peer, 1);
+            assert!(
+                matches!(
+                    first.run_if_woken(),
+                    Poll::Ready(Ok(TestResponse { id: 1, .. }))
+                ),
+                "first request was never woken for its response"
+            );
+        }
+
+        #[test]
+        fn pending_request_is_woken_after_another_is_cancelled() {
+            let (connection, peer) = connection();
+            let mut first = Task::start(&connection, 1);
+            let second = Task::start(&connection, 2);
+
+            // The second request holds the IO's waker, and goes away without a response.
+            drop(second);
+            assert!(first.run_if_woken().is_pending());
+
+            reply(&peer, 1);
+            assert!(
+                matches!(
+                    first.run_if_woken(),
+                    Poll::Ready(Ok(TestResponse { id: 1, .. }))
+                ),
+                "first request was never woken for its response"
+            );
+        }
+
+        /// The reproduction from the issue, on a real executor.
+        #[tokio::test]
+        async fn spawned_requests_both_complete() {
+            let (connection, peer) = connection();
+
+            let first = tokio::spawn(connection.send(request(1)));
+            tokio::task::yield_now().await;
+            let second = tokio::spawn(connection.send(request(2)));
+            tokio::task::yield_now().await;
+
+            reply(&peer, 2);
+            let response = tokio::time::timeout(Duration::from_secs(1), second)
+                .await
+                .expect("second request hung")
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.id, 2);
+
+            reply(&peer, 1);
+            let response = tokio::time::timeout(Duration::from_secs(1), first)
+                .await
+                .expect("first request hung")
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.id, 1);
+        }
     }
 }
