@@ -709,6 +709,7 @@ where
             trace!(?tag, "start message send");
             codec.start_send_unpin(message)?;
             self.ready.store(false, Ordering::Release);
+            self.inbox.pending_response(tag, Waker::noop());
 
             if let Some(waker) = self.send_queue.try_recv() {
                 // Notify another task which was waiting for the slot to send messages.
@@ -832,7 +833,7 @@ where
 
         loop {
             trace!("poll response check inbox");
-            if let Some(message) = self.inbox.check_inbox(tag) {
+            if let Some(message) = self.inbox.check_inbox(tag, cx.waker()) {
                 trace!("inbox has this message");
                 return Poll::Ready(Ok(message));
             }
@@ -840,8 +841,8 @@ where
             trace!("poll response recv");
             match self.poll_next(io_cx) {
                 Poll::Ready(Some(Ok(message))) => {
-                    let tag = message.tag();
-                    trace!(?tag, "Received message");
+                    let rx_tag = message.tag();
+                    trace!(?rx_tag, "Received message");
                     self.inbox.recieve(message);
                 }
                 Poll::Ready(Some(Err(e))) => {
@@ -997,7 +998,8 @@ where
         }
     }
 
-    fn check_inbox(&self, tag: &M::Tag) -> Option<M> {
+    /// Checks the inbox for a response with the given tag, returning it if found.
+    fn check_inbox(&self, tag: &M::Tag, waker: &Waker) -> Option<M> {
         let mut inbox = self.items.lock();
         match inbox.get_mut(tag) {
             Some(inflight @ Inflight::Response(_)) => {
@@ -1008,10 +1010,15 @@ where
 
                 Some(response)
             }
+            Some(Inflight::Pending(pending)) => {
+                pending.clone_from(waker);
+                None
+            }
             _ => None,
         }
     }
 
+    /// Wakes one pending task, if there is one.
     fn wake_one(&self) {
         let inbox = self.items.lock();
         if let Some(waker) = inbox.values().find_map(|inflight| match inflight {
@@ -1285,7 +1292,7 @@ mod tests {
         let waker = Waker::noop();
         inbox.pending_response(tag.clone(), waker);
 
-        assert!(inbox.check_inbox(&tag).is_none());
+        assert!(inbox.check_inbox(&tag, waker).is_none());
 
         let response = TestResponse {
             id: 1,
@@ -1294,11 +1301,11 @@ mod tests {
 
         inbox.recieve(response.clone());
 
-        let received = inbox.check_inbox(&tag);
+        let received = inbox.check_inbox(&tag, waker);
         assert!(received.is_some());
         assert_eq!(received.unwrap().result, "test");
 
-        assert!(inbox.check_inbox(&tag).is_none());
+        assert!(inbox.check_inbox(&tag, waker).is_none());
     }
 
     #[test]
@@ -1311,7 +1318,7 @@ mod tests {
 
         inbox.remove(&tag);
 
-        assert!(inbox.check_inbox(&tag).is_none());
+        assert!(inbox.check_inbox(&tag, waker).is_none());
     }
 
     #[test]
@@ -1642,5 +1649,148 @@ mod tests {
                 .unwrap();
             assert_eq!(response.id, 1);
         }
+    }
+
+    /// Regression test for #96: a request sent directly by `try_enqueue_request`
+    /// (no driver holding the codec) must still receive its response.
+    #[test]
+    fn test_try_enqueue_request_receives_response() {
+        let mut connection =
+            FramedConnection::<_, TestRequest, TestResponse>::new(MockCodec::new());
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert!(matches!(
+            tower::Service::poll_ready(&mut connection, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        let mut future = connection.send(TestRequest {
+            id: 1,
+            data: "test".to_string(),
+        });
+        assert!(future.try_enqueue_request().unwrap());
+        assert!(future.is_request_enqueued());
+
+        // The peer replies only after the request has been sent.
+        connection.inner.codec.lock().add_response(TestResponse {
+            id: 1,
+            result: "success".to_string(),
+        });
+
+        match Pin::new(&mut future).poll(&mut cx) {
+            Poll::Ready(Ok(response)) => assert_eq!(response.result, "success"),
+            other => panic!("expected the response to be delivered, got {other:?}"),
+        }
+    }
+
+    #[derive(Default)]
+    struct WakeFlag(AtomicBool);
+
+    impl std::task::Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl WakeFlag {
+        fn woken(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    fn request(id: u32) -> TestRequest {
+        TestRequest {
+            id,
+            data: "test".to_string(),
+        }
+    }
+
+    fn response(id: u32) -> TestResponse {
+        TestResponse {
+            id,
+            result: "success".to_string(),
+        }
+    }
+
+    fn ready_connection() -> FramedConnection<MockCodec, TestRequest, TestResponse> {
+        let mut connection = FramedConnection::new(MockCodec::new());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            tower::Service::poll_ready(&mut connection, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        connection
+    }
+
+    /// A response read by a different response future must be kept for its owner.
+    #[test]
+    fn test_try_enqueued_response_read_by_another_future() {
+        let connection = ready_connection();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let mut first = connection.send(request(1));
+        assert!(first.try_enqueue_request().unwrap());
+        // Flushes the first request, so the codec can accept another.
+        assert!(Pin::new(&mut first).poll(&mut cx).is_pending());
+
+        connection.inner.codec.lock().add_response(response(1));
+
+        // The second future reads the first future's response off the codec.
+        let mut second = connection.send(request(2));
+        assert!(Pin::new(&mut second).poll(&mut cx).is_pending());
+
+        assert!(matches!(
+            Pin::new(&mut first).poll(&mut cx),
+            Poll::Ready(Ok(TestResponse { id: 1, .. }))
+        ));
+    }
+
+    /// A future waiting while someone else holds the codec (e.g. a driver) must
+    /// be woken when its response is received.
+    #[test]
+    fn test_try_enqueued_future_is_woken_by_another_reader() {
+        let connection = ready_connection();
+
+        let mut future = connection.send(request(1));
+        assert!(future.try_enqueue_request().unwrap());
+
+        let inner = Arc::clone(&connection.inner);
+        let codec = inner.codec.lock();
+
+        let flag = Arc::new(WakeFlag::default());
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut future).poll(&mut cx).is_pending());
+
+        // Stands in for the codec holder reading the response.
+        inner.inbox.recieve(response(1));
+        drop(codec);
+
+        assert!(flag.woken(), "future was never woken");
+        assert!(matches!(
+            Pin::new(&mut future).poll(&mut cx),
+            Poll::Ready(Ok(TestResponse { id: 1, .. }))
+        ));
+    }
+
+    /// The waker from the most recent poll is the one which must be woken.
+    #[test]
+    fn test_response_wakes_most_recent_waker() {
+        let connection = ready_connection();
+        let mut future = connection.send(request(1));
+
+        let old = Arc::new(WakeFlag::default());
+        let old_waker = Waker::from(Arc::clone(&old));
+        let mut cx = Context::from_waker(&old_waker);
+        assert!(Pin::new(&mut future).poll(&mut cx).is_pending());
+
+        let new = Arc::new(WakeFlag::default());
+        let new_waker = Waker::from(Arc::clone(&new));
+        let mut cx = Context::from_waker(&new_waker);
+        assert!(Pin::new(&mut future).poll(&mut cx).is_pending());
+
+        connection.inner.inbox.recieve(response(1));
+
+        assert!(new.woken(), "latest waker was never woken");
     }
 }
