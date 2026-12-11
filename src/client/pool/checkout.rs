@@ -26,6 +26,7 @@ use self::ids::CheckoutId;
 use super::ManagerRef;
 use super::PoolableConnection;
 use super::Pooled;
+use super::Token;
 use super::manager::ConnectionManagerConfig;
 
 #[cfg(debug_assertions)]
@@ -50,7 +51,6 @@ mod ids {
     }
 }
 
-#[pin_project(project = WaitingProjected)]
 pub(crate) enum Waiting<C, B>
 where
     C: PoolableConnection<B>,
@@ -58,12 +58,12 @@ where
 {
     /// The checkout is waiting on an idle connection, and should
     /// attempt its own connection in the interim as well.
-    Idle(#[pin] Receiver<Pooled<C, B>>),
+    Idle(Receiver<Pooled<C, B>>),
 
-    /// The checkout is waiting on a connection currently in the process
-    /// of connecting, and should wait for that connection to complete,
-    /// not starting its own connection.
-    Connecting(#[pin] Receiver<Pooled<C, B>>),
+    /// The checkout is in line behind another connection attempt, and should
+    /// not start its own until its turn comes, which is signalled by the
+    /// second channel closing.
+    Connecting(Receiver<Pooled<C, B>>, Receiver<()>),
 
     /// There is no manager for connections to wait for.
     None,
@@ -76,12 +76,7 @@ where
 {
     fn close(&mut self) {
         match self {
-            Waiting::Idle(rx) => {
-                rx.close();
-            }
-            Waiting::Connecting(rx) => {
-                rx.close();
-            }
+            Waiting::Idle(rx) | Waiting::Connecting(rx, _) => rx.close(),
             Waiting::None => {}
         }
 
@@ -97,7 +92,7 @@ where
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Waiting::Idle(_) => f.debug_tuple("Idle").finish(),
-            Waiting::Connecting(_) => f.debug_tuple("Connecting").finish(),
+            Waiting::Connecting(..) => f.debug_tuple("Connecting").finish(),
             Waiting::None => f.debug_tuple("Nomanager").finish(),
         }
     }
@@ -113,16 +108,6 @@ where
     NotReady,
 }
 
-impl<C, B> WaitingPoll<C, B>
-where
-    C: PoolableConnection<B>,
-    B: Send + 'static,
-{
-    fn is_ready(&self) -> bool {
-        matches!(self, WaitingPoll::Connected(_) | WaitingPoll::Closed)
-    }
-}
-
 impl<C, B> Future for Waiting<C, B>
 where
     C: PoolableConnection<B>,
@@ -130,28 +115,42 @@ where
 {
     type Output = WaitingPoll<C, B>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let polled = match self.as_mut().project() {
-            WaitingProjected::Idle(rx) => match rx.poll(cx) {
-                Poll::Ready(Ok(connection)) => Poll::Ready(WaitingPoll::Connected(connection)),
-                Poll::Ready(Err(_)) => Poll::Ready(WaitingPoll::Closed),
-                Poll::Pending => Poll::Ready(WaitingPoll::NotReady),
-            },
-            WaitingProjected::Connecting(rx) => match rx.poll(cx) {
-                Poll::Ready(Ok(connection)) => Poll::Ready(WaitingPoll::Connected(connection)),
-                Poll::Ready(Err(_)) => Poll::Ready(WaitingPoll::Closed),
-                Poll::Pending => Poll::Pending,
-            },
-            WaitingProjected::None => Poll::Ready(WaitingPoll::Closed),
-        };
-
-        if let Poll::Ready(p) = &polled {
-            if p.is_ready() {
-                self.as_mut().set(Waiting::None);
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let (received, released) = match this {
+            Waiting::Idle(rx) => (Pin::new(rx).poll(cx), false),
+            Waiting::Connecting(rx, turn) => {
+                // Check our turn first. A connection sent to us before we were
+                // released is then certain to be visible below.
+                let released = Pin::new(turn).poll(cx).is_ready();
+                (Pin::new(rx).poll(cx), released)
             }
+            Waiting::None => return Poll::Ready(WaitingPoll::Closed),
         };
 
-        polled
+        match received {
+            Poll::Ready(result) => {
+                *this = Waiting::None;
+                Poll::Ready(match result {
+                    Ok(connection) => WaitingPoll::Connected(connection),
+                    Err(_) => WaitingPoll::Closed,
+                })
+            }
+            Poll::Pending => {
+                if released {
+                    // Our turn to connect, but keep listening for a
+                    // connection while we do.
+                    if let Waiting::Connecting(rx, _) = std::mem::replace(this, Waiting::None) {
+                        *this = Waiting::Idle(rx);
+                    }
+                }
+
+                match this {
+                    Waiting::Connecting(..) => Poll::Pending,
+                    _ => Poll::Ready(WaitingPoll::NotReady),
+                }
+            }
+        }
     }
 }
 
@@ -265,14 +264,12 @@ where
     #[pin]
     inner: InnerCheckoutConnecting<T, P, R>,
     meta: ConnectorMeta,
-    /// Whether this checkout is the one responsible for the manager's shared
-    /// `connecting` flag (i.e. it is the checkout other checkouts are
-    /// queued up waiting behind). Only such a checkout should release those
-    /// waiters if it is abandoned before its connection attempt finishes.
-    is_leader: bool,
     /// Tracks the permit for the manager's limit on simultaneous connection
     /// attempts, if one is configured.
     permit: Permit,
+    /// Identifies this checkout to its manager, to hold a place in line to
+    /// connect. `None` if this checkout will never need one.
+    token: Option<Token>,
     #[cfg(debug_assertions)]
     id: CheckoutId,
 }
@@ -316,11 +313,11 @@ where
                         connector.take().expect("connector is present"),
                     ),
                     meta: ConnectorMeta::new(), // New meta to avoid holding spans in the spawned task
-                    is_leader: *this.is_leader,
                     // Carry over whatever permit state we already have (held
                     // or still being acquired): this is the same connection
                     // attempt continuing in the background, not a new one.
                     permit: std::mem::replace(this.permit, Permit::Unbounded),
+                    token: *this.token,
                     #[cfg(debug_assertions)]
                     id: *this.id,
                 })
@@ -370,10 +367,10 @@ where
             waiter: Waiting::None,
             inner: InnerCheckoutConnecting::Connecting(Box::pin(connector)),
             meta: ConnectorMeta::new(),
-            is_leader: false,
             // A detached checkout has no manager, and so no shared limit on
             // simultaneous connection attempts to observe.
             permit: Permit::Unbounded,
+            token: None,
             #[cfg(debug_assertions)]
             id,
         }
@@ -395,26 +392,28 @@ where
             waiter: Waiting::Idle(waiter),
             inner: InnerCheckoutConnecting::Connected(Some((connection, request))),
             meta,
-            is_leader: false,
             // We already have a connection; we will never drive a
             // connector, so there is nothing to acquire a permit for.
             permit: Permit::Unbounded,
+            token: None,
             #[cfg(debug_assertions)]
             id,
         }
     }
 
-    /// Constructs a checkout which is only waiting behind another
-    /// checkout's connection attempt, but carries its own connector in case
-    /// it needs to fall back to attempting a connection itself.
+    /// Constructs a checkout which is in line behind another checkout's
+    /// connection attempt, but carries its own connector in case it needs to
+    /// attempt a connection itself, which it will once `turn` closes.
     ///
     /// `connecting_permits` should be the manager's limit (if any) on
     /// simultaneous connection attempts: if this checkout is later released
     /// from waiting and must attempt its own connection, it will first
     /// acquire a permit, just as the original leader would have.
     pub(super) fn new_connecting(
+        token: Token,
         manager: ManagerRef<P::Connection, R>,
         waiter: Receiver<Pooled<P::Connection, R>>,
+        turn: Receiver<()>,
         connector: Connector<T, P, R>,
         connecting_permits: Option<Arc<Semaphore>>,
     ) -> Self {
@@ -427,35 +426,28 @@ where
 
         Self {
             manager,
-            waiter: Waiting::Connecting(waiter),
+            waiter: Waiting::Connecting(waiter, turn),
             inner: InnerCheckoutConnecting::Connecting(Box::pin(connector)),
             meta,
-            is_leader: false,
             permit: Permit::new(connecting_permits),
+            token: Some(token),
             #[cfg(debug_assertions)]
             id,
         }
     }
 
-    /// Constructs a checkout which is responsible for establishing a new
-    /// connection on behalf of the manager.
-    ///
-    /// `is_leader` should be `true` exactly when this checkout is the one
-    /// that caused the manager's shared `connecting` flag to be set (i.e.
-    /// other checkouts may be queued up waiting on it). If such a checkout is
-    /// abandoned before its connection attempt finishes, those waiters must
-    /// be released so they can attempt their own connections instead of
-    /// hanging forever.
+    /// Constructs a checkout which starts establishing a new connection
+    /// right away.
     ///
     /// `connecting_permits` is the manager's limit (if any) on simultaneous
     /// connection attempts; a permit will be acquired from it before this
     /// checkout actually starts driving its connector.
     pub(super) fn new_idle(
+        token: Token,
         manager: ManagerRef<P::Connection, R>,
         waiter: Receiver<Pooled<P::Connection, R>>,
         connector: Connector<T, P, R>,
         config: &ConnectionManagerConfig,
-        is_leader: bool,
         connecting_permits: Option<Arc<Semaphore>>,
     ) -> Self {
         #[cfg(debug_assertions)]
@@ -463,7 +455,7 @@ where
         let meta = ConnectorMeta::new();
 
         #[cfg(debug_assertions)]
-        tracing::trace!( %id, "creating new checkout");
+        tracing::trace!(%id, "creating new checkout");
 
         let inner = if config.continue_after_preemption {
             InnerCheckoutConnecting::ConnectingWithDelayDrop(Some(Box::pin(connector)))
@@ -477,8 +469,8 @@ where
             inner,
 
             meta,
-            is_leader,
             permit: Permit::new(connecting_permits),
+            token: Some(token),
             #[cfg(debug_assertions)]
             id,
         }
@@ -511,26 +503,10 @@ where
             // waiter is pending? Probably not, ideally our semantics should keep the manager
             // from containing multiple connections if they can be multiplexed.
 
-            // If we were purely waiting behind someone else's connection
-            // attempt (rather than also driving our own), remember that here
-            // so we can tell, below, whether our waiter closing means we are
-            // now the one responsible for driving a connection attempt.
-            let was_following = matches!(*this.waiter, Waiting::Connecting(_));
-
             if let WaitingPoll::Connected(connection) = ready!(this.waiter.as_mut().poll(cx)) {
                 debug!("connection recieved from waiter");
 
                 return Poll::Ready(Ok(connection));
-            }
-
-            if was_following {
-                // Whoever we were waiting behind gave up (failed, or was
-                // abandoned) without ever delivering a connection to us. We
-                // are now the one attempting a connection on everyone's
-                // behalf: if we, in turn, fail or are abandoned, we must
-                // release the next waiter in line ourselves.
-                trace!("promoted from waiting to attempting our own connection");
-                *this.is_leader = true;
             }
         }
 
@@ -546,7 +522,11 @@ where
                 this.waiter.close();
                 let (connection, request) = conn.take().expect("checkout request already taken");
                 this.inner.set(InnerCheckoutConnecting::Done(Some(request)));
-                Poll::Ready(Ok(register_connected(this.manager, connection)))
+                Poll::Ready(Ok(register_connected(
+                    this.manager,
+                    connection,
+                    *this.token,
+                )))
             }
             CheckoutConnectingProj::Connecting(connector) => {
                 ready!(this.permit.poll_acquire(cx));
@@ -554,12 +534,13 @@ where
                 let result = ready!(connector.as_mut().poll_connector(
                     {
                         let manager = this.manager.clone();
+                        let token = *this.token;
                         move |multiplex| {
                             trace!(
                                 "connection can be shared, telling manager to wait for handshake"
                             );
-                            if let Some(mut manager) = manager.lock() {
-                                manager.connected_in_handshake(multiplex);
+                            if let (Some(token), Some(mut manager)) = (token, manager.lock()) {
+                                manager.connected_in_handshake(token, multiplex);
                             }
                         }
                     },
@@ -573,9 +554,13 @@ where
                 this.inner.set(InnerCheckoutConnecting::Done(Some(request)));
 
                 match result {
-                    Ok(connection) => Poll::Ready(Ok(register_connected(this.manager, connection))),
+                    Ok(connection) => Poll::Ready(Ok(register_connected(
+                        this.manager,
+                        connection,
+                        *this.token,
+                    ))),
                     Err(e) => {
-                        release_waiters_on_failure(this.manager);
+                        leave_line(this.manager, *this.token);
                         Poll::Ready(Err(e))
                     }
                 }
@@ -587,12 +572,13 @@ where
                 let result = ready!(connector.as_mut().poll_connector(
                     {
                         let manager = this.manager.clone();
+                        let token = *this.token;
                         move |multiplex| {
                             trace!(
                                 "connection can be shared, telling manager to wait for handshake"
                             );
-                            if let Some(mut manager) = manager.lock() {
-                                manager.connected_in_handshake(multiplex);
+                            if let (Some(token), Some(mut manager)) = (token, manager.lock()) {
+                                manager.connected_in_handshake(token, multiplex);
                             }
                         }
                     },
@@ -606,9 +592,13 @@ where
                 this.inner.set(InnerCheckoutConnecting::Done(request));
 
                 match result {
-                    Ok(connection) => Poll::Ready(Ok(register_connected(this.manager, connection))),
+                    Ok(connection) => Poll::Ready(Ok(register_connected(
+                        this.manager,
+                        connection,
+                        *this.token,
+                    ))),
                     Err(e) => {
-                        release_waiters_on_failure(this.manager);
+                        leave_line(this.manager, *this.token);
                         Poll::Ready(Err(e))
                     }
                 }
@@ -621,43 +611,47 @@ where
     }
 }
 
-/// Release any other checkouts waiting on this (now failed) connection attempt.
-///
-/// When a checkout is connecting on behalf of the manager (e.g. because it is
-/// expected to produce a connection that can be shared), other checkouts may
-/// be parked in [`Waiting::Connecting`], purely waiting for this attempt to
-/// finish rather than connecting themselves. If this attempt fails, nothing
-/// else will ever complete their waiting channel, so they must be released
-/// here so they can fall back to their own connection attempts.
-fn release_waiters_on_failure<C, B>(managerref: &ManagerRef<C, B>)
+/// Give up our place in the manager's line of connection attempts, letting
+/// whoever is behind us make their own.
+fn leave_line<C, B>(managerref: &ManagerRef<C, B>, token: Option<Token>)
 where
     C: PoolableConnection<B>,
     B: Send + 'static,
 {
-    if let Some(mut manager) = managerref.lock() {
-        manager.connection_failed();
+    if let (Some(token), Some(mut manager)) = (token, managerref.lock()) {
+        manager.leave(token);
     }
 }
 
 /// Register a connection with the manager referenced here.
-fn register_connected<C, B>(managerref: &ManagerRef<C, B>, mut connection: C) -> Pooled<C, B>
+fn register_connected<C, B>(
+    managerref: &ManagerRef<C, B>,
+    mut connection: C,
+    token: Option<Token>,
+) -> Pooled<C, B>
 where
     C: PoolableConnection<B>,
     B: Send + 'static,
 {
     if let Some(mut manager) = managerref.lock() {
-        if let Some(reused) = connection.reuse() {
+        let pooled = if let Some(reused) = connection.reuse() {
             manager.push(reused, managerref);
-            return Pooled {
+            Pooled {
                 connection: Some(connection),
                 manager: ManagerRef::none(),
-            };
+            }
         } else {
-            return Pooled {
+            Pooled {
                 connection: Some(connection),
                 manager: managerref.clone(),
-            };
+            }
+        };
+        // Leave only after pushing, so that anyone who can share this
+        // connection receives it instead of starting their own.
+        if let Some(token) = token {
+            manager.leave(token);
         }
+        return pooled;
     }
 
     // No manager or lock was available, so we can't add the connection to the manager.
@@ -680,6 +674,7 @@ where
 {
     fn drop(mut self: Pin<&mut Self>) {
         if let Some(checkout) = self.as_mut().as_delayed() {
+            // The attempt carries on, so it keeps our place in line.
             #[cfg(debug_assertions)]
             tracing::trace!(id=%self.id, "drop for delayed checkout");
             tokio::task::spawn(async move {
@@ -688,35 +683,9 @@ where
                 }
             });
         } else {
-            // If we are the checkout responsible for the manager's shared
-            // `connecting` flag, and we're being dropped without ever
-            // having finished our connection attempt (successfully or
-            // with an error, both of which transition `inner` to `Done`),
-            // then anyone queued up waiting for us must be released so they
-            // can attempt their own connection instead of hanging forever
-            // on a connection that will never arrive.
-            //
-            // A non-leader (a checkout that was only ever waiting on someone
-            // else) has no such obligation: other waiters may still be
-            // legitimately served by the real leader, so its drop should
-            // only clear its own claim on `connecting`.
-            let abandoned_before_finishing =
-                !matches!(self.inner, InnerCheckoutConnecting::Done(_));
-            let is_leader = self.is_leader;
-
-            // Close our own waiter first. Otherwise, if we're the leader and
-            // end up releasing the next waiter below, we could mistake our
-            // own (still technically open) entry in the queue for one that
-            // actually needs releasing, wasting the release on ourselves.
+            // Close our waiter first, so the manager can discard it.
             self.as_mut().project().waiter.close();
-
-            if let Some(mut manager) = self.manager.lock() {
-                if is_leader && abandoned_before_finishing {
-                    manager.connection_failed();
-                } else {
-                    manager.cancel_connection();
-                }
-            }
+            leave_line(&self.manager, self.token);
             #[cfg(debug_assertions)]
             tracing::trace!(id=%self.id, "drop for checkout");
         }
@@ -749,6 +718,7 @@ mod test {
         }
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn verify_checkout_id() {
         let id = CheckoutId(0);
@@ -802,7 +772,8 @@ mod test {
         assert_eq!(format!("{idle:?}"), "Idle");
 
         let (_tx, rx) = tokio::sync::oneshot::channel();
-        let connecting: Waiting<MockSender, MockRequest> = Waiting::Connecting(rx);
+        let connecting: Waiting<MockSender, MockRequest> =
+            Waiting::Connecting(rx, tokio::sync::oneshot::channel().1);
         assert_eq!(format!("{connecting:?}"), "Connecting");
     }
 
@@ -854,72 +825,82 @@ mod test {
     }
 
     #[cfg(feature = "mock")]
+    fn poll_once(
+        waiting: &mut Waiting<MockSender, MockRequest>,
+    ) -> Poll<WaitingPoll<MockSender, MockRequest>> {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        Pin::new(waiting).poll(&mut cx)
+    }
+
+    #[cfg(feature = "mock")]
     #[test]
     fn waiting_connecting_pending_blocks_the_whole_future() {
         // Unlike `Idle`, a pending `Connecting` waiter blocks the entire
         // future rather than reporting `NotReady`, since a checkout in this
         // mode should not attempt its own connection while another is in
         // progress elsewhere.
-        let (_tx, rx) = tokio::sync::oneshot::channel::<Pooled<MockSender, MockRequest>>();
-        let mut waiting: Pin<Box<Waiting<MockSender, MockRequest>>> =
-            Box::pin(Waiting::Connecting(rx));
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let (_turn_tx, turn) = tokio::sync::oneshot::channel();
+        let mut waiting = Waiting::Connecting(rx, turn);
 
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
-
-        let poll = waiting.as_mut().poll(&mut cx);
-        assert!(poll.is_pending());
+        assert!(poll_once(&mut waiting).is_pending());
     }
 
     #[cfg(feature = "mock")]
     #[test]
     fn waiting_connecting_resolves_when_connection_sent() {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let mut waiting: Pin<Box<Waiting<MockSender, MockRequest>>> =
-            Box::pin(Waiting::Connecting(rx));
+        let (_turn_tx, turn) = tokio::sync::oneshot::channel();
+        let mut waiting = Waiting::Connecting(rx, turn);
 
         assert!(tx.send(mock_pooled()).is_ok());
 
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
+        let poll = poll_once(&mut waiting);
+        assert!(matches!(poll, Poll::Ready(WaitingPoll::Connected(_))));
+        assert!(matches!(waiting, Waiting::None));
+    }
 
-        let poll = waiting.as_mut().poll(&mut cx);
+    #[cfg(feature = "mock")]
+    #[test]
+    fn waiting_connecting_becomes_idle_when_its_turn_comes() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (turn_tx, turn) = tokio::sync::oneshot::channel();
+        let mut waiting = Waiting::Connecting(rx, turn);
+
+        drop(turn_tx);
+
+        let poll = poll_once(&mut waiting);
+        assert!(matches!(poll, Poll::Ready(WaitingPoll::NotReady)));
+        assert!(matches!(waiting, Waiting::Idle(_)));
+        assert!(!tx.is_closed(), "should still accept a connection");
+    }
+
+    #[cfg(feature = "mock")]
+    #[test]
+    fn waiting_connecting_prefers_a_connection_over_its_turn() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (turn_tx, turn) = tokio::sync::oneshot::channel();
+        let mut waiting = Waiting::Connecting(rx, turn);
+
+        assert!(tx.send(mock_pooled()).is_ok());
+        drop(turn_tx);
+
+        let poll = poll_once(&mut waiting);
         assert!(matches!(poll, Poll::Ready(WaitingPoll::Connected(_))));
     }
 
     #[cfg(feature = "mock")]
     #[test]
     fn waiting_connecting_closed_when_sender_dropped() {
-        // This is the key recovery path: if the leading connection attempt
-        // fails or is abandoned and releases its waiters, a checkout that was
-        // purely waiting must observe `Closed` so it can fall back to its own
-        // connection attempt.
         let (tx, rx) = tokio::sync::oneshot::channel::<Pooled<MockSender, MockRequest>>();
-        let mut waiting: Pin<Box<Waiting<MockSender, MockRequest>>> =
-            Box::pin(Waiting::Connecting(rx));
+        let (_turn_tx, turn) = tokio::sync::oneshot::channel();
+        let mut waiting = Waiting::Connecting(rx, turn);
 
         drop(tx);
 
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
-
-        let poll = waiting.as_mut().poll(&mut cx);
+        let poll = poll_once(&mut waiting);
         assert!(matches!(poll, Poll::Ready(WaitingPoll::Closed)));
-    }
-
-    #[cfg(feature = "mock")]
-    #[test]
-    fn waiting_resets_to_none_once_ready() {
-        let (tx, rx) = tokio::sync::oneshot::channel::<Pooled<MockSender, MockRequest>>();
-        drop(tx);
-        let mut waiting: Pin<Box<Waiting<MockSender, MockRequest>>> =
-            Box::pin(Waiting::Connecting(rx));
-
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
-
-        let _ = waiting.as_mut().poll(&mut cx);
-        assert!(matches!(*waiting, Waiting::None));
+        assert!(matches!(waiting, Waiting::None));
     }
 
     #[cfg(feature = "mock")]
@@ -932,13 +913,5 @@ mod test {
 
         assert!(matches!(waiting, Waiting::None));
         assert!(tx.is_closed());
-    }
-
-    #[cfg(feature = "mock")]
-    #[test]
-    fn waiting_poll_is_ready_variants() {
-        assert!(WaitingPoll::<MockSender, MockRequest>::Closed.is_ready());
-        assert!(WaitingPoll::<MockSender, MockRequest>::Connected(mock_pooled()).is_ready());
-        assert!(!WaitingPoll::<MockSender, MockRequest>::NotReady.is_ready());
     }
 }

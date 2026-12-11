@@ -3,8 +3,26 @@ use std::{collections::HashMap, fmt, num::NonZeroUsize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Token(NonZeroUsize);
 
+/// Issues tokens which are unique to this counter (until it wraps around).
+#[derive(Debug)]
+pub(super) struct TokenCounter(NonZeroUsize);
+
+impl Default for TokenCounter {
+    fn default() -> Self {
+        Self(NonZeroUsize::MIN)
+    }
+}
+
+impl TokenCounter {
+    pub(super) fn issue(&mut self) -> Token {
+        let token = Token(self.0);
+        self.0 = self.0.checked_add(1).unwrap_or(NonZeroUsize::MIN);
+        token
+    }
+}
+
 pub(crate) struct TokenMap<K> {
-    counter: NonZeroUsize,
+    counter: TokenCounter,
     map: HashMap<K, Token>,
 }
 
@@ -19,7 +37,7 @@ impl<K> fmt::Debug for TokenMap<K> {
 impl<K> Default for TokenMap<K> {
     fn default() -> Self {
         Self {
-            counter: NonZeroUsize::new(1).unwrap(),
+            counter: TokenCounter::default(),
             map: HashMap::new(),
         }
     }
@@ -30,15 +48,7 @@ where
     K: Eq + std::hash::Hash,
 {
     pub fn insert(&mut self, key: K) -> Token {
-        *self.map.entry(key).or_insert_with(|| {
-            let token = Token(self.counter);
-            self.counter = self
-                .counter
-                .checked_add(1)
-                .or(NonZeroUsize::new(1))
-                .unwrap();
-            token
-        })
+        *self.map.entry(key).or_insert_with(|| self.counter.issue())
     }
 }
 
@@ -50,7 +60,7 @@ pub(crate) mod test_key {
     #[test]
     fn token_wrap() {
         let mut map = TokenMap {
-            counter: NonZeroUsize::new(usize::MAX).unwrap(),
+            counter: TokenCounter(NonZeroUsize::MAX),
             ..Default::default()
         };
         let foo = map.insert("key");
