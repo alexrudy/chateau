@@ -21,6 +21,7 @@ pub fn crypto_provider() -> Option<Arc<CryptoProvider>> {
     return Some(Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
 
     #[cfg(all(feature = "tls-ring", not(feature = "tls-aws-lc")))]
+    #[allow(deprecated)]
     return Some(Arc::new(rustls::crypto::ring::default_provider()));
 
     #[allow(unreachable_code)]
