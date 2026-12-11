@@ -400,6 +400,11 @@ where
                         // Yield, so that a stream which only returns errors
                         // can't starve other tasks.
                         cx.waker().wake_by_ref();
+                        ready!(self.as_mut().project().framed.poll_flush(cx)).inspect_err(
+                            |error| {
+                                debug!(skipped = true, "flush error: {error}");
+                            },
+                        )?;
                         return Poll::Pending;
                     }
                     Poll::Ready(Err(error)) => {
@@ -440,7 +445,7 @@ mod tests {
         AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream,
     };
     use tokio::sync::Notify;
-    use tokio_util::codec::{LinesCodec, LinesCodecError};
+    use tokio_util::codec::{FramedWrite, LinesCodec, LinesCodecError};
 
     use super::*;
     use crate::framed::Joined;
@@ -536,6 +541,27 @@ mod tests {
 
         assert_eq!(responses, ["first", "second"]);
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn response_is_flushed_while_read_errors_are_skipped() {
+        let (client, server) = tokio::io::duplex(1024);
+        // One request, followed by a stream which never stops failing.
+        let requests = futures::stream::iter([Ok("first".to_string())]).chain(
+            futures::stream::repeat_with(|| Err(io::Error::other("bad datagram").into())),
+        );
+        // Unlike a channel, this holds responses in a buffer until flushed.
+        let responses = FramedWrite::new(server, LinesCodec::new());
+        let connection = FramedConnection::new(
+            tower::service_fn(echo_or_fail),
+            Joined::new(requests, responses),
+            true,
+        )
+        .skip_read_errors();
+        let server = tokio::spawn(connection);
+
+        assert_eq!(read_response(&mut BufReader::new(client)).await, "first");
+        server.abort();
     }
 
     #[tokio::test]
