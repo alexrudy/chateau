@@ -305,12 +305,16 @@ where
         let mut this = self.project();
 
         match this.inner.as_mut().project() {
-            CheckoutConnectingProj::ConnectingWithDelayDrop(connector) if connector.is_some() => {
+            CheckoutConnectingProj::ConnectingWithDelayDrop(connector)
+                if connector.as_ref().is_some_and(|c| c.can_complete()) =>
+            {
                 tracing::trace!("converting checkout to delayed drop");
                 Some(Checkout {
                     manager: this.manager.clone(),
                     waiter: Waiting::None,
-                    inner: InnerCheckoutConnecting::ConnectingDelayed(connector.take().unwrap()),
+                    inner: InnerCheckoutConnecting::ConnectingDelayed(
+                        connector.take().expect("connector is present"),
+                    ),
                     meta: ConnectorMeta::new(), // New meta to avoid holding spans in the spawned task
                     is_leader: *this.is_leader,
                     // Carry over whatever permit state we already have (held
@@ -335,8 +339,8 @@ where
                 request
             }
             CheckoutConnectingProj::Connecting(pin) => pin.as_mut().take_request_pinned(),
-            CheckoutConnectingProj::ConnectingWithDelayDrop(pin) => pin
-                .take()
+            CheckoutConnectingProj::ConnectingWithDelayDrop(connector) => connector
+                .as_mut()
                 .expect("checkout connector already taken")
                 .as_mut()
                 .take_request_pinned(),
@@ -598,8 +602,8 @@ where
 
                 this.waiter.close();
                 this.permit.release();
-                let request = connector.as_mut().take_request_pinned();
-                this.inner.set(InnerCheckoutConnecting::Done(Some(request)));
+                let request = connector.as_mut().take_request_if_present();
+                this.inner.set(InnerCheckoutConnecting::Done(request));
 
                 match result {
                     Ok(connection) => Poll::Ready(Ok(register_connected(this.manager, connection))),

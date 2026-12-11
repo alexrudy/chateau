@@ -153,7 +153,8 @@ where
     /// 3. The checkout will create a new connection if none is available.
     /// 4. During the connection phase, if a new connection is returned to the pool, it will be returned
     /// in place of this one. If `continue_after_preemtion` is `true` in the pool config, the in-progress
-    /// connection will continue in the background and be returned to the pool on completion.
+    /// connection will continue in the background if it has already started, and then be returned to
+    /// the pool on completion.
     #[cfg_attr(not(tarpaulin), tracing::instrument(skip_all, fields(?key), level="debug"))]
     pub(crate) fn checkout<T, P>(&self, key: K, connector: Connector<T, P, R>) -> Checkout<T, P, R>
     where

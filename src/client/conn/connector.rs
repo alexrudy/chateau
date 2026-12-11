@@ -191,6 +191,17 @@ where
             .take()
             .expect("Request unavailalbe after polling")
     }
+
+    /// True if this attempt can be driven to completion: either it still
+    /// holds the request, or it has already passed the point of needing it.
+    pub(crate) fn can_complete(&self) -> bool {
+        self.request.is_some() || !matches!(self.state, ConnectorState::PollReadyTransport { .. })
+    }
+
+    /// Take the request, if it hasn't already been taken.
+    pub(crate) fn take_request_if_present(self: Pin<&mut Self>) -> Option<R> {
+        self.project().request.take()
+    }
 }
 
 #[allow(type_alias_bounds)]
