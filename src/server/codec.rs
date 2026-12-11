@@ -372,7 +372,7 @@ where
         loop {
             // Write as much as we can before pending.
             if let Poll::Ready(Err(error)) = self.as_mut().poll_write(cx) {
-                debug!("Write error: {error}");
+                debug!("write error: {error}");
                 return Err(error).into();
             };
 
@@ -390,7 +390,7 @@ where
             if !self.cancelled {
                 match self.as_mut().poll_read(cx) {
                     Poll::Ready(Ok(ReadAction::Terminated)) => {
-                        trace!("Read terminated: cancel");
+                        trace!("read terminated: cancel");
                         let this = self.as_mut().project();
                         *this.cancelled = true;
                     }
@@ -400,24 +400,23 @@ where
                         // Yield, so that a stream which only returns errors
                         // can't starve other tasks.
                         cx.waker().wake_by_ref();
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(Err(error)) => {
-                        debug!("Read error: {error}");
-                        return Err(error).into();
-                    }
-                    Poll::Pending if self.tasks.is_empty() => {
-                        // No more tasks to poll, but there might be data sitting
-                        // in the outbound buffer, so try to flush it. Normally, this isn't
-                        // worth it, but there is nothing left to do before we return pending.
                         ready!(self.as_mut().project().framed.poll_flush(cx)).inspect_err(
                             |error| {
-                                debug!("flush error: {error}");
+                                debug!(skipped = true, "flush error: {error}");
                             },
                         )?;
                         return Poll::Pending;
                     }
+                    Poll::Ready(Err(error)) => {
+                        debug!("read error: {error}");
+                        return Err(error).into();
+                    }
                     Poll::Pending => {
+                        ready!(self.as_mut().project().framed.poll_flush(cx)).inspect_err(
+                            |error| {
+                                debug!(cancelled=?self.cancelled, "flush error: {error}");
+                            },
+                        )?;
                         return Poll::Pending;
                     }
                 }
@@ -426,6 +425,9 @@ where
                 return self.as_mut().poll_shutdown(cx);
             } else {
                 // Tasks are still running.
+                ready!(self.as_mut().project().framed.poll_flush(cx)).inspect_err(|error| {
+                    debug!(cancelled=?self.cancelled, "flush error: {error}");
+                })?;
                 return Poll::Pending;
             }
         }
@@ -434,11 +436,16 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use futures::future::BoxFuture;
     use futures::{SinkExt as _, StreamExt as _};
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio_util::codec::{LinesCodec, LinesCodecError};
+    use tokio::io::{
+        AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream,
+    };
+    use tokio::sync::Notify;
+    use tokio_util::codec::{FramedWrite, LinesCodec, LinesCodecError};
 
     use super::*;
     use crate::framed::Joined;
@@ -537,10 +544,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn response_is_flushed_while_read_errors_are_skipped() {
+        let (client, server) = tokio::io::duplex(1024);
+        // One request, followed by a stream which never stops failing.
+        let requests = futures::stream::iter([Ok("first".to_string())]).chain(
+            futures::stream::repeat_with(|| Err(io::Error::other("bad datagram").into())),
+        );
+        // Unlike a channel, this holds responses in a buffer until flushed.
+        let responses = FramedWrite::new(server, LinesCodec::new());
+        let connection = FramedConnection::new(
+            tower::service_fn(echo_or_fail),
+            Joined::new(requests, responses),
+            true,
+        )
+        .skip_read_errors();
+        let server = tokio::spawn(connection);
+
+        assert_eq!(read_response(&mut BufReader::new(client)).await, "first");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn service_error_keeps_multiplexed_connection_open() {
         let (output, result) = serve("first\nfail\nthird\n", true, true).await;
 
         assert_eq!(output, "first\nthird\n");
         assert!(result.is_ok());
+    }
+
+    /// How long to wait for a response which should be available immediately.
+    const TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// Echoes each request line, except:
+    /// - `hang` never completes.
+    /// - `wait` completes once `release` is notified.
+    #[derive(Clone, Default)]
+    struct TestService {
+        release: Arc<Notify>,
+    }
+
+    impl tower::Service<String> for TestService {
+        type Response = String;
+        type Error = LinesCodecError;
+        type Future = BoxFuture<'static, Result<String, LinesCodecError>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: String) -> Self::Future {
+            let release = self.release.clone();
+            Box::pin(async move {
+                match request.as_str() {
+                    "hang" => std::future::pending().await,
+                    "wait" => release.notified().await,
+                    _ => {}
+                }
+                Ok(request)
+            })
+        }
+    }
+
+    /// Serve a connection in the background, returning the client side of it.
+    fn spawn_server(service: TestService, multiplex: bool) -> BufReader<DuplexStream> {
+        let (client, server) = tokio::io::duplex(1024);
+        let connection =
+            FramedProtocol::new(LinesCodec::new(), multiplex).serve_connection(server, service);
+        tokio::spawn(connection);
+        BufReader::new(client)
+    }
+
+    async fn read_response(client: &mut BufReader<DuplexStream>) -> String {
+        let mut line = String::new();
+        tokio::time::timeout(TIMEOUT, client.read_line(&mut line))
+            .await
+            .expect("response was not flushed while another request was pending")
+            .expect("read response");
+        line.trim_end().to_owned()
+    }
+
+    #[tokio::test]
+    async fn multiplexed_response_is_flushed_while_earlier_request_is_pending() {
+        let mut client = spawn_server(TestService::default(), true);
+
+        client.write_all(b"hang\nfast\n").await.unwrap();
+
+        assert_eq!(read_response(&mut client).await, "fast");
+    }
+
+    #[tokio::test]
+    async fn pipelined_response_is_flushed_while_later_request_is_pending() {
+        let mut client = spawn_server(TestService::default(), false);
+
+        client.write_all(b"fast\nhang\n").await.unwrap();
+
+        assert_eq!(read_response(&mut client).await, "fast");
+    }
+
+    #[tokio::test]
+    async fn response_completed_later_is_flushed_while_another_request_is_pending() {
+        let service = TestService::default();
+        let release = service.release.clone();
+        let mut client = spawn_server(service, true);
+
+        client.write_all(b"hang\nwait\n").await.unwrap();
+        // Let the connection read both requests and go idle before completing one.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release.notify_one();
+
+        assert_eq!(read_response(&mut client).await, "wait");
+    }
+
+    #[tokio::test]
+    async fn response_is_flushed_after_read_closes_while_another_request_is_pending() {
+        let mut client = spawn_server(TestService::default(), true);
+
+        client.write_all(b"hang\nfast\n").await.unwrap();
+        // Close the client's write half, so the server stops reading requests.
+        client.shutdown().await.unwrap();
+
+        assert_eq!(read_response(&mut client).await, "fast");
     }
 }
