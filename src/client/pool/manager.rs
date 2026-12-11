@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Semaphore;
+use tokio::sync::oneshot::Receiver;
 use tokio::sync::oneshot::Sender;
 use tracing::trace;
 
@@ -19,6 +20,8 @@ use crate::client::conn::Transport;
 use super::IdleConnections;
 use super::PoolableConnection;
 use super::Pooled;
+use super::Token;
+use super::key::TokenCounter;
 use super::lock::ArcMutex;
 use super::lock::ArcMutexGuard;
 use super::lock::WeakMutex;
@@ -108,6 +111,15 @@ where
     }
 }
 
+/// A checkout's place in line to establish a shared connection.
+#[derive(Debug)]
+struct Turn {
+    token: Token,
+    /// Dropped to tell the checkout to start connecting. `None` if it never
+    /// had to wait.
+    start: Option<Sender<()>>,
+}
+
 /// Manage a set of connections in the pool
 #[derive(Debug)]
 pub(super) struct InnerConnectionManager<C, R>
@@ -115,8 +127,14 @@ where
     C: PoolableConnection<R>,
     R: Send + 'static,
 {
-    connecting: bool,
+    /// Checkouts which will accept a connection returned to this manager.
     waiting: VecDeque<Sender<Pooled<C, R>>>,
+    /// Checkouts taking turns to establish a connection which is expected to
+    /// be shared. The first is connecting, and the rest wait for it. When
+    /// this is empty, nobody needs to wait.
+    line: VecDeque<Turn>,
+    /// Identifies checkouts, so they can find their place in `line`.
+    tokens: TokenCounter,
     idle: IdleConnections<C, R>,
     config: Arc<ConnectionManagerConfig>,
     /// Limits the number of simultaneous connection attempts to this host.
@@ -138,8 +156,9 @@ where
             .map(|limit| Arc::new(Semaphore::new(limit)));
 
         ArcMutex::new(Self {
-            connecting: false,
             waiting: VecDeque::new(),
+            line: VecDeque::new(),
+            tokens: TokenCounter::default(),
             idle: IdleConnections::default(),
             config,
             connecting_permits,
@@ -165,97 +184,104 @@ where
 
         trace!("checkout interested in pooled connections");
         manager.waiting.push_back(tx);
+        let token = manager.tokens.issue();
 
-        if manager.connecting {
+        // Only make others wait for us if we can multiplex our connection,
+        // but wait for anyone who is already ahead of us either way.
+        let turn = if multiplex || !manager.line.is_empty() {
+            manager.join(token)
+        } else {
+            None
+        };
+
+        if let Some(turn) = turn {
             trace!("connection in progress elsewhere, will wait");
             Checkout::new_connecting(
+                token,
                 manager.downgrade(),
                 rx,
+                turn,
                 connector,
                 manager.connecting_permits.clone(),
             )
         } else {
-            // If we're about to block other connection attempts behind this
-            // one, this checkout becomes the "leader" responsible for that
-            // shared state: if it's abandoned before finishing, it must
-            // release any checkouts that queued up waiting for it.
-            let is_leader = multiplex;
-            if multiplex {
-                // Only block new connection attempts if we can multiplex on this one.
-                trace!("checkout of multiplexed connection, other connections should wait");
-                manager.connecting = true;
-            }
             trace!("connecting to host");
             Checkout::new_idle(
+                token,
                 manager.downgrade(),
                 rx,
                 connector,
                 &manager.config,
-                is_leader,
                 manager.connecting_permits.clone(),
             )
         }
     }
 
-    /// Cancel the pending connection attempt.
-    pub(in crate::client) fn cancel_connection(&mut self) {
-        if self.connecting {
-            trace!("pending connection cancelled");
-        }
-        self.connecting = false;
+    /// Join the back of the line. If someone is ahead, returns a channel
+    /// which closes when it is our turn to connect.
+    fn join(&mut self, token: Token) -> Option<Receiver<()>> {
+        let (start, turn) = tokio::sync::oneshot::channel();
+        let follows = !self.line.is_empty();
+        self.line.push_back(Turn {
+            token,
+            start: follows.then_some(start),
+        });
+        follows.then_some(turn)
     }
 
-    /// Mark the in-progress connection attempt as having failed.
+    /// Give up a place in line, because the checkout has finished or been
+    /// abandoned. This does nothing if it has no place.
     ///
-    /// The checkouts that were waiting for this connection attempt (because
-    /// it looked like it could be shared) can not be served by it any more.
-    /// Rather than releasing all of them at once -- which would turn a
-    /// single failure into a thundering herd of simultaneous connection
-    /// attempts -- this releases exactly one of them (dropping its `Sender`
-    /// wakes it, so it can attempt its own connection) and leaves the rest
-    /// queued up behind it, as if it were the new leader. If that one also
-    /// fails or is abandoned, its own call to this method releases the next
-    /// one in turn, and so on, until either someone succeeds (waking
-    /// everyone still queued via `push`) or the queue is exhausted.
-    pub(in crate::client) fn connection_failed(&mut self) {
-        while let Some(waiter) = self.waiting.pop_front() {
-            if waiter.is_closed() {
-                // Already abandoned, e.g. this is our own waiter (already
-                // closed above, before we got here) or a waiter belonging to
-                // a checkout that has already given up.
-                continue;
-            }
+    /// If it was first, only the next in line starts connecting. Releasing
+    /// everyone would turn a single failure into a thundering herd of
+    /// simultaneous connection attempts.
+    pub(super) fn leave(&mut self, token: Token) {
+        self.waiting.retain(|waiter| !waiter.is_closed());
 
-            trace!("connection attempt failed, releasing next waiter in line");
-            // Leave `connecting` set: whoever we just released is now
-            // effectively the leader that everyone else still in the queue
-            // is waiting behind. Dropping `waiter` here closes its receiver.
+        let Some(index) = self.line.iter().position(|turn| turn.token == token) else {
             return;
-        }
+        };
+        self.line.remove(index);
 
-        trace!("connection attempt failed, no other waiters remain");
-        self.connecting = false;
+        if index == 0 {
+            if let Some(next) = self.line.front_mut() {
+                trace!("releasing next checkout in line");
+                next.start = None;
+            }
+        }
+    }
+
+    /// Tell everyone in line to stop waiting.
+    fn release_all(&mut self) {
+        if !self.line.is_empty() {
+            trace!(waiters=%self.line.len(), "releasing everyone in line");
+        }
+        self.line.clear();
     }
 
     /// Mark a connection as connected, but not done with the handshake.
     ///
-    /// New connection attempts will wait for this connection to complete the
-    /// handshake and re-use it if possible.
-    pub(in crate::client) fn connected_in_handshake(&mut self, multiplex: bool) {
-        self.connecting = multiplex;
-        if !multiplex {
-            // We can't multiplex on this connection, so all waiters should give up
-            // and start their own connection attempts.
-            trace!(waiters=%self.waiting.len(), "dropping waiters");
+    /// If it can be shared, new connection attempts will wait for it to
+    /// complete the handshake and re-use it.
+    pub(in crate::client) fn connected_in_handshake(&mut self, token: Token, multiplex: bool) {
+        if multiplex {
+            // We may only have found this out now (e.g. through ALPN).
+            if self.line.is_empty() {
+                self.join(token);
+            }
+        } else if self.line.front().is_some_and(|turn| turn.token == token) {
+            // We can't share this connection after all, so everyone waiting
+            // for it should start their own, and shouldn't be handed this one.
             self.waiting.clear();
+            self.release_all();
         }
     }
 
     /// Push a connection back onto this manager
     //TODO: If arbitrary self types ever stabilize, this could use them.
     pub(super) fn push(&mut self, mut connection: C, manager: &WeakMutex<Self>) {
-        self.connecting = false;
         let _span = tracing::trace_span!("manager::push").entered();
+        let shared = connection.can_share();
 
         trace!(waiters=%self.waiting.len(), "walking waiters");
 
@@ -296,12 +322,21 @@ where
         trace!("push idle connection");
         self.idle
             .push(connection, Some(self.config.max_idle_per_host));
+
+        // Release only after sending, so that nobody starts connecting while
+        // this connection is on its way to them.
+        if shared {
+            self.release_all();
+        }
     }
 
     pub(super) fn pop(&mut self) -> Option<C> {
         self.idle.pop(self.config.idle_timeout)
     }
 }
+
+#[cfg(all(test, feature = "mock"))]
+mod leader_follower;
 
 #[cfg(all(test, feature = "mock"))]
 mod tests {
@@ -761,9 +796,9 @@ mod tests {
         assert!(leader_result.is_err(), "leader should fail to connect");
 
         assert_eq!(
-            manager.inner.lock().waiting.len(),
-            1,
-            "only follower_b should remain queued after the leader fails"
+            manager.inner.lock().line.len(),
+            2,
+            "follower_a should now lead, with follower_b behind it"
         );
 
         // `follower_b` must still be untouched: nobody has released it yet,
@@ -786,9 +821,9 @@ mod tests {
         );
 
         assert_eq!(
-            manager.inner.lock().waiting.len(),
-            0,
-            "follower_b should have been released after follower_a also failed"
+            manager.inner.lock().line.len(),
+            1,
+            "follower_b should lead after follower_a also failed"
         );
 
         let follower_b_result = tokio::time::timeout(Duration::from_secs(1), follower_b)
@@ -883,8 +918,8 @@ mod tests {
         assert!(follower_result.unwrap().is_open());
 
         assert!(
-            !manager.inner.lock().connecting,
-            "connecting flag should be reset"
+            manager.inner.lock().line.is_empty(),
+            "nobody should be left in line"
         );
     }
 
