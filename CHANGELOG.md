@@ -11,33 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Gracefully shutdown spawned connections with a timeout
+- *(server)* `skip_read_errors` option for framed connections, which drops a bad frame and keeps reading. Useful when many peers share one transport, such as a UDP socket.
+- *(server)* `with_timeout` for graceful shutdown, which cancels connections still open when the timeout expires and returns `ServerError::ShutdownTimeout`.
 
 ### Fixed
 
-- clipply lint
-- Allow framed to skip read errors
-- pipelined framed  tasks propagate errors
-
-### Other
-
-- Gracefully handling new connections
-- Return an error when a domain is not valid for TLS
-- Add CI workflows for advisory semver checks
-- TLS Info Reciever fails gracefully
-- Skip abandonned duplex connects
-- *(pool)* leader/follower queue
-- add an e2e demonstration for closed streams in the pool
-- notify waiters when stream errors or closes
-- flush when skipping a read error
-- *(codec)* poll flush before pending in codec loop
-- *(client)* apply NO_DELAY to sockets
-- delayed drop after request taken
-- try-enque registers interest in response
-- allow deprecated ring backend
-- Hold multiple wakers for IO tasks
-- Connection drvier no longer panics
-- graceful shutdown signal handling
+- *(pool)* Concurrent connection attempts now wait in a leader/follower queue. Only the leader connects, followers share its connection, and the next in line takes over if it fails.
+- *(client)* Waiting requests are notified when a framed stream errors or closes, and the closed connection is not polled again.
+- *(client)* `try_enqueue_request` registers interest in the response, so it is no longer dropped if another task receives it.
+- *(client)* Framed IO keeps a waker for every waiting task, so tasks are no longer left asleep when another registers after them.
+- *(client)* A connection attempt is no longer continued in the background if it can't make progress because its request has already been taken.
+- *(client)* The `NO_DELAY` setting is now applied to TCP sockets.
+- *(client)* The framed connection driver no longer panics due to a bug in the send queue.
+- *(server)* Responses are flushed while the codec is waiting on reads, so in-flight requests can make progress.
+- *(server)* Errors from the service are handled on framed connections: pipelined connections close, while multiplexed connections log the error and keep serving.
+- *(server)* Graceful shutdown stops accepting new connections and waits for existing connections to finish, including those accepted but still waiting for their service.
+- *(server)* A duplex connection attempt abandoned by the client is skipped, instead of returning an error from accept.
+- *(client)* Connecting with TLS to an invalid domain now returns an error instead of panicking.
+- *(tls)* Receiving TLS connection info returns `None` instead of panicking when the sender has been dropped.
 
 ## [0.5.1](https://github.com/alexrudy/chateau/compare/v0.5.0...v0.5.1) - 2026-12-10
 
