@@ -12,10 +12,12 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
+use std::time::Duration;
 
 use chateau::rt::Executor;
 use chateau::server::{Accept, Connection, Protocol, Server, ServerError};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::advance;
 use tower::Service;
 
 // ---------------------------------------------------------------------------
@@ -959,4 +961,135 @@ async fn graceful_shutdown_on_tokio_waits_for_open_connections() {
 
     connection.finish();
     server.await.unwrap().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// GracefulShutdown: timeout
+//
+// These run on a paused tokio clock, which only moves when a test advances it.
+// ---------------------------------------------------------------------------
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+const TICK: Duration = Duration::from_millis(1);
+const LONG_TIME: Duration = Duration::from_secs(60 * 60);
+
+fn graceful_with_timeout() -> (
+    Harness,
+    oneshot::Sender<()>,
+    Task<impl Future<Output = Result<(), ServerError>>>,
+) {
+    let (harness, server) = server();
+    let (trigger, signal) = signal();
+    let task = Task::new(server.with_graceful_shutdown(signal).with_timeout(TIMEOUT));
+    (harness, trigger, task)
+}
+
+/// The scenario from issue #110: a connection which never finishes.
+#[tokio::test(start_paused = true)]
+async fn graceful_timeout_cancels_connections_which_never_finish() {
+    let (h, trigger, mut server) = graceful_with_timeout();
+    let connections = [h.dialer.connect(), h.dialer.connect()];
+    assert!(server.poll().is_pending());
+    h.executor.run();
+
+    trigger.send(()).unwrap();
+    assert!(server.poll().is_pending());
+    h.executor.run();
+    assert!(connections.iter().all(|c| c.shutdowns() == 1));
+
+    let wakes = server.wakes();
+    advance(TIMEOUT - TICK).await;
+    assert_eq!(server.wakes(), wakes);
+    assert!(server.poll().is_pending());
+
+    advance(TICK * 2).await;
+    assert_eq!(server.wakes(), wakes + 1);
+
+    // The server does not resolve until the connections are gone.
+    assert!(server.poll().is_pending());
+    assert!(connections.iter().all(|c| !c.is_dropped()));
+
+    h.executor.run();
+    assert_eq!(h.executor.running(), 0);
+    assert!(connections.iter().all(|c| c.is_dropped()));
+    assert_error(server.poll(), "graceful shutdown timed out");
+}
+
+#[tokio::test(start_paused = true)]
+async fn graceful_timeout_starts_at_the_signal() {
+    let (h, trigger, mut server) = graceful_with_timeout();
+    h.dialer.connect();
+    assert!(server.poll().is_pending());
+
+    // Time spent serving does not count against the timeout.
+    advance(LONG_TIME).await;
+    assert!(server.poll().is_pending());
+
+    trigger.send(()).unwrap();
+    assert!(server.poll().is_pending());
+
+    advance(TIMEOUT - TICK).await;
+    assert!(server.poll().is_pending());
+
+    advance(TICK * 2).await;
+    assert!(server.poll().is_pending());
+    h.executor.run();
+    assert_error(server.poll(), "graceful shutdown timed out");
+}
+
+#[tokio::test(start_paused = true)]
+async fn graceful_timeout_does_not_delay_a_clean_shutdown() {
+    let (h, trigger, mut server) = graceful_with_timeout();
+    let connection = h.dialer.connect();
+    assert!(server.poll().is_pending());
+    trigger.send(()).unwrap();
+    assert!(server.poll().is_pending());
+
+    // The clock has not moved, so only the connection closing can resolve this.
+    connection.finish();
+    h.executor.run();
+    assert_ok(server.poll());
+}
+
+#[tokio::test(start_paused = true)]
+async fn graceful_timeout_covers_a_service_which_is_never_made() {
+    let (h, trigger, mut server) = graceful_with_timeout();
+    h.make.update(|make| make.hold_make = true);
+    let connection = h.dialer.connect();
+    assert!(server.poll().is_pending());
+    trigger.send(()).unwrap();
+    assert!(server.poll().is_pending());
+
+    advance(TIMEOUT + TICK).await;
+    assert_error(server.poll(), "graceful shutdown timed out");
+    assert!(!connection.is_served());
+    assert!(connection.is_dropped());
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_graceful_server_with_a_timeout_does_not_cancel_connections() {
+    let (h, trigger, mut server) = graceful_with_timeout();
+    let connection = h.dialer.connect();
+    assert!(server.poll().is_pending());
+    trigger.send(()).unwrap();
+    assert!(server.poll().is_pending());
+
+    drop(server);
+    advance(LONG_TIME).await;
+    h.executor.run();
+
+    assert_eq!(h.executor.running(), 1);
+    assert!(!connection.is_dropped());
+}
+
+#[tokio::test(start_paused = true)]
+async fn graceful_without_a_timeout_waits_indefinitely() {
+    let (h, trigger, mut server) = graceful();
+    h.dialer.connect();
+    assert!(server.poll().is_pending());
+    trigger.send(()).unwrap();
+    assert!(server.poll().is_pending());
+
+    advance(LONG_TIME).await;
+    assert!(server.poll().is_pending());
 }

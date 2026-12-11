@@ -48,6 +48,48 @@ pub(crate) fn channel() -> (Sender, Receiver) {
     (Sender(Some(rx)), Receiver(Arc::new(tx)))
 }
 
+/// Cancels every [`Cancellation`] created alongside it.
+///
+/// Unlike [`Sender`], dropping this does nothing: only an explicit call to
+/// [`Canceller::cancel`] has an effect.
+#[cfg(feature = "server")]
+#[derive(Debug)]
+pub(crate) struct Canceller(tokio::sync::watch::Sender<bool>);
+
+#[cfg(feature = "server")]
+impl Canceller {
+    pub(crate) fn cancel(&self) {
+        self.0.send_replace(true);
+        tracing::trace!("sending cancel signal");
+    }
+}
+
+/// Resolves, as a future, once the [`Canceller`] is used.
+#[cfg(feature = "server")]
+#[derive(Debug, Clone)]
+pub(crate) struct Cancellation(tokio::sync::watch::Receiver<bool>);
+
+#[cfg(feature = "server")]
+impl IntoFuture for Cancellation {
+    type IntoFuture = BoxFuture<'static, ()>;
+    type Output = ();
+
+    fn into_future(mut self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let dropped = self.0.wait_for(|cancelled| *cancelled).await.is_err();
+            if dropped {
+                std::future::pending::<()>().await;
+            }
+        })
+    }
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn cancellation() -> (Canceller, Cancellation) {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    (Canceller(tx), Cancellation(rx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

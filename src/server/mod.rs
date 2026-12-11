@@ -42,6 +42,7 @@
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 use std::{fmt, io};
 
 use tracing::Instrument;
@@ -300,6 +301,45 @@ where
     }
 }
 
+#[pin_project::pin_project(project=GracefulTimeoutProj)]
+enum GracefulTimeout {
+    None,
+    Inactive(Duration),
+    Active(#[pin] tokio::time::Sleep),
+    Expired,
+}
+
+enum Timeout {
+    NotStarted,
+    Elapsed,
+}
+
+impl GracefulTimeout {
+    fn start(mut self: Pin<&mut Self>) {
+        let duration = if let GracefulTimeoutProj::Inactive(duration) = self.as_mut().project() {
+            *duration
+        } else {
+            return;
+        };
+
+        self.set(GracefulTimeout::Active(tokio::time::sleep(duration)));
+    }
+
+    fn is_expired(&self) -> bool {
+        matches!(self, GracefulTimeout::Expired)
+    }
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Timeout> {
+        match self.project() {
+            GracefulTimeoutProj::None => Poll::Ready(Timeout::NotStarted),
+            GracefulTimeoutProj::Inactive(_) => Poll::Ready(Timeout::NotStarted),
+            GracefulTimeoutProj::Active(sleep) => sleep.poll(cx).map(|_| Timeout::Elapsed),
+            // Elapsed is only reported once.
+            GracefulTimeoutProj::Expired => Poll::Pending,
+        }
+    }
+}
+
 /// A server that can accept connections, and run each connection, and can
 /// also process graceful shutdown signals.
 ///
@@ -316,8 +356,14 @@ where
     #[pin]
     signal: F,
 
+    #[pin]
+    timeout: GracefulTimeout,
+
     channel: notify::Receiver,
     shutdown: notify::Sender,
+
+    canceller: notify::Canceller,
+    cancellation: notify::Cancellation,
 
     #[pin]
     finished: notify::Notified,
@@ -335,14 +381,31 @@ where
     fn new(server: Server<A, P, S, R, E>, signal: F) -> Self {
         let (tx, rx) = notify::channel();
         let (tx2, rx2) = notify::channel();
+        let (canceller, cancellation) = notify::cancellation();
         Self {
             server: server.into_future(),
             signal,
             channel: rx,
             shutdown: tx,
+            canceller,
+            cancellation,
             finished: rx2.into_future(),
             connection: tx2,
+            timeout: GracefulTimeout::None,
         }
+    }
+
+    /// Sets the timeout for the graceful shutdown.
+    ///
+    /// The timer starts when the shutdown signal resolves. If connections are
+    /// still open when it expires, they are cancelled, and once they have all
+    /// been dropped the server resolves to [`ServerError::ShutdownTimeout`].
+    ///
+    /// Cancelling drops the connection future. It does not stop tasks which the
+    /// protocol or service spawned separately.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = GracefulTimeout::Inactive(timeout);
+        self
     }
 }
 
@@ -379,6 +442,9 @@ where
                 // tells connections to start shutting down
                 this.shutdown.send();
 
+                // start the shutdown timer
+                this.timeout.as_mut().start();
+
                 // stops accepting new connections
                 *this.server.as_mut().project().closed = true;
             }
@@ -395,14 +461,33 @@ where
             match this.finished.as_mut().poll(cx) {
                 Poll::Ready(()) => {
                     debug!("all connections closed");
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(if this.timeout.is_expired() {
+                        Err(ServerError::ShutdownTimeout)
+                    } else {
+                        Ok(())
+                    });
                 }
                 Poll::Pending => {}
+            }
+
+            // If the shutdown timer has expired, cancel whatever is left, then
+            // go around again to wait for it to be dropped.
+            if matches!(
+                this.timeout.as_mut().poll(cx),
+                Poll::Ready(Timeout::Elapsed)
+            ) {
+                debug!("shutdown timer expired");
+                this.timeout.set(GracefulTimeout::Expired);
+                this.canceller.cancel();
+                // abandon any connection still waiting for its service
+                this.server.as_mut().project().state.set(State::Preparing);
+                continue;
             }
 
             match this.server.as_mut().poll_once(cx) {
                 Poll::Ready(Ok(Some(conn))) => {
                     let shutdown_rx = this.channel.clone();
+                    let cancellation = this.cancellation.clone();
                     let finished_tx = this.connection.clone();
 
                     let span = conn.span().clone();
@@ -413,6 +498,7 @@ where
                         .execute(GracefulConnectionDriver::new(
                             conn,
                             shutdown_rx,
+                            cancellation,
                             finished_tx,
                             span,
                         ));
@@ -444,6 +530,10 @@ pub enum ServerError {
     /// Errors from the MakeService part of the server.
     #[error("make service: {0}")]
     MakeService(#[source] BoxError),
+
+    /// The graceful shutdown timeout expired before all connections closed.
+    #[error("graceful shutdown timed out")]
+    ShutdownTimeout,
 }
 
 impl ServerError {
