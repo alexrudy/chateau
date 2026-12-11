@@ -172,6 +172,7 @@ where
             server: self,
             state: State::Preparing,
             span: tracing::debug_span!("accept"),
+            closed: false,
         }
     }
 }
@@ -191,6 +192,8 @@ where
 
     #[pin]
     state: State<A::Connection, S::Future>,
+
+    closed: bool,
 }
 
 #[derive(Debug)]
@@ -222,6 +225,9 @@ where
         let mut me = self.as_mut().project();
 
         match me.state.as_mut().project() {
+            StateProj::Preparing | StateProj::Accepting if *me.closed => {
+                return Poll::Pending;
+            }
             StateProj::Preparing => {
                 ready!(
                     me.span
@@ -316,8 +322,6 @@ where
     #[pin]
     finished: notify::Notified,
     connection: notify::Sender,
-
-    accept: bool,
 }
 
 impl<A, P, S, R, E, F> GracefulShutdown<A, P, S, R, E, F>
@@ -338,7 +342,6 @@ where
             shutdown: tx,
             finished: rx2.into_future(),
             connection: tx2,
-            accept: true,
         }
     }
 }
@@ -371,14 +374,20 @@ where
         loop {
             // Check the shutdown signal before accepting a connection. The signal
             // must not be polled again once it has resolved.
-            if *this.accept && this.signal.as_mut().poll(cx).is_ready() {
+            if !*this.server.as_mut().project().closed && this.signal.as_mut().poll(cx).is_ready() {
                 debug!("received shutdown signal");
                 // tells connections to start shutting down
                 this.shutdown.send();
-                // closes our copy of the connection sender
-                this.connection.send();
+
                 // stops accepting new connections
-                *this.accept = false;
+                *this.server.as_mut().project().closed = true;
+            }
+
+            // Close our copy of the connection sender once no more connections
+            // can be spawned.
+            let server = this.server.as_ref().get_ref();
+            if server.closed && !matches!(server.state, State::Making { .. }) {
+                this.connection.send();
             }
 
             // If all connections have been closed, we definitely don't want to poll
@@ -387,11 +396,6 @@ where
                 Poll::Ready(()) => {
                     debug!("all connections closed");
                     return Poll::Ready(Ok(()));
-                }
-                Poll::Pending if !*this.accept => {
-                    // we don't want to accept new connections,
-                    // so just return pending from poll on this.finished
-                    return Poll::Pending;
                 }
                 Poll::Pending => {}
             }

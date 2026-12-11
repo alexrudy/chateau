@@ -854,18 +854,33 @@ fn graceful_ignores_accept_errors_once_signalled() {
 }
 
 #[test]
-fn graceful_abandons_a_connection_whose_service_is_still_being_made() {
+fn graceful_serves_a_connection_whose_service_is_still_being_made() {
     let (h, trigger, mut server) = graceful();
     h.make.update(|make| make.hold_make = true);
     let connection = h.dialer.connect();
     assert!(server.poll().is_pending());
 
     trigger.send(()).unwrap();
-    assert_ok(server.poll());
+    assert!(server.poll().is_pending());
     assert!(!connection.is_served());
+    let late = h.dialer.connect();
 
-    drop(server);
-    assert!(connection.is_dropped());
+    let wakes = server.wakes();
+    h.make.update(|make| make.hold_make = false);
+    assert_eq!(server.wakes(), wakes + 1);
+    assert!(server.poll().is_pending());
+    assert!(connection.is_served());
+    assert_eq!(h.executor.running(), 1);
+
+    // It is asked to shut down right away, but still gets to finish.
+    h.executor.run();
+    assert_eq!(connection.shutdowns(), 1);
+    assert!(server.poll().is_pending());
+
+    connection.finish();
+    h.executor.run();
+    assert_ok(server.poll());
+    assert!(!late.is_served());
 }
 
 #[test]
