@@ -33,6 +33,7 @@ use std::{
 
 use pin_project::pin_project;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tracing::debug;
 
 #[cfg(feature = "client")]
 use crate::client::pool::PoolableStream;
@@ -247,11 +248,17 @@ impl Accept for DuplexIncoming {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::Connection, Self::Error>> {
-        if let Some(request) = ready!(self.receiver.poll_recv(cx)) {
-            let stream = request.ack(self.max_buf_size)?;
-            Poll::Ready(Ok(stream))
-        } else {
-            Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+        loop {
+            if let Some(request) = ready!(self.receiver.poll_recv(cx)) {
+                if let Ok(stream) = request
+                    .ack(self.max_buf_size)
+                    .inspect_err(|error| debug!("accept client error: {error}"))
+                {
+                    return Poll::Ready(Ok(stream));
+                }
+            } else {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            }
         }
     }
 }
@@ -260,11 +267,17 @@ impl futures::Stream for DuplexIncoming {
     type Item = Result<DuplexStream, io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(request) = ready!(self.receiver.poll_recv(cx)) {
-            let stream = request.ack(self.max_buf_size)?;
-            Poll::Ready(Some(Ok(stream)))
-        } else {
-            Poll::Ready(None)
+        loop {
+            if let Some(request) = ready!(self.receiver.poll_recv(cx)) {
+                if let Ok(stream) = request
+                    .ack(self.max_buf_size)
+                    .inspect_err(|error| debug!("accept client error: {error}"))
+                {
+                    return Poll::Ready(Some(Ok(stream)));
+                }
+            } else {
+                return Poll::Ready(None);
+            }
         }
     }
 }
@@ -313,5 +326,122 @@ mod test {
         .unwrap();
 
         assert_eq!(&buf[..5], b"world");
+    }
+
+    // These tests poll by hand with `now_or_never`, so they need no runtime,
+    // and a future which never resolves fails the test instead of hanging it.
+
+    /// Start a connection attempt, then drop it before the server accepts it.
+    fn abandon_connect(client: &super::DuplexClient) {
+        use futures::FutureExt;
+
+        // A single poll queues the request, which then waits for the server.
+        assert!(client.connect(1024).now_or_never().is_none());
+    }
+
+    /// Poll the `Accept` implementation once.
+    #[cfg(feature = "server")]
+    fn try_accept(
+        incoming: &mut super::DuplexIncoming,
+    ) -> Option<Result<super::DuplexStream, std::io::Error>> {
+        use crate::server::conn::Accept;
+        use futures::FutureExt;
+        use std::pin::Pin;
+
+        std::future::poll_fn(|cx| Pin::new(&mut *incoming).poll_accept(cx)).now_or_never()
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn accept_skips_abandoned_connections() {
+        use futures::FutureExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut incoming) = super::pair();
+        abandon_connect(&client);
+        abandon_connect(&client);
+
+        let mut connect = std::pin::pin!(client.connect(1024));
+        assert!(connect.as_mut().now_or_never().is_none());
+
+        let mut server_stream = try_accept(&mut incoming)
+            .expect("accept is ready")
+            .expect("accept succeeds");
+        let mut client_stream = connect
+            .now_or_never()
+            .expect("connect is ready")
+            .expect("connect succeeds");
+
+        // The accepted stream belongs to the client which is still waiting.
+        client_stream
+            .write_all(b"hello")
+            .now_or_never()
+            .expect("write is ready")
+            .unwrap();
+        let mut buf = [0u8; 5];
+        server_stream
+            .read_exact(&mut buf)
+            .now_or_never()
+            .expect("read is ready")
+            .unwrap();
+        assert_eq!(&buf, b"hello");
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn accept_waits_after_abandoned_connection() {
+        use futures::FutureExt;
+
+        let (client, mut incoming) = super::pair();
+        abandon_connect(&client);
+
+        assert!(try_accept(&mut incoming).is_none());
+
+        // A later client still gets through.
+        let mut connect = std::pin::pin!(client.connect(1024));
+        assert!(connect.as_mut().now_or_never().is_none());
+        assert!(try_accept(&mut incoming).expect("accept is ready").is_ok());
+        assert!(connect.now_or_never().expect("connect is ready").is_ok());
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn accept_errors_when_clients_are_gone() {
+        let (client, mut incoming) = super::pair();
+        abandon_connect(&client);
+        drop(client);
+
+        let error = try_accept(&mut incoming)
+            .expect("accept is ready")
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
+    #[test]
+    fn stream_skips_abandoned_connections() {
+        use futures::{FutureExt, StreamExt};
+
+        let (client, mut incoming) = super::pair();
+        abandon_connect(&client);
+        abandon_connect(&client);
+
+        let mut connect = std::pin::pin!(client.connect(1024));
+        assert!(connect.as_mut().now_or_never().is_none());
+
+        let accepted = incoming.next().now_or_never().expect("next is ready");
+        assert!(accepted.expect("stream is open").is_ok());
+        assert!(connect.now_or_never().expect("connect is ready").is_ok());
+    }
+
+    #[test]
+    fn stream_ends_when_clients_are_gone() {
+        use futures::{FutureExt, StreamExt};
+
+        let (client, mut incoming) = super::pair();
+        abandon_connect(&client);
+        drop(client);
+
+        let next = incoming.next().now_or_never().expect("next is ready");
+        assert!(next.is_none());
     }
 }
