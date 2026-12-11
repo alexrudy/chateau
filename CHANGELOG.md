@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2](https://github.com/alexrudy/chateau/compare/v0.5.1...v0.5.2) - 2026-12-11
+
+### Added
+
+- Gracefully shutdown spawned connections with a timeout
+
+### Fixed
+
+- clipply lint
+- Allow framed to skip read errors
+- pipelined framed  tasks propagate errors
+
+### Other
+
+- Gracefully handling new connections
+- Return an error when a domain is not valid for TLS
+- Add CI workflows for advisory semver checks
+- TLS Info Reciever fails gracefully
+- Skip abandonned duplex connects
+- *(pool)* leader/follower queue
+- add an e2e demonstration for closed streams in the pool
+- notify waiters when stream errors or closes
+- flush when skipping a read error
+- *(codec)* poll flush before pending in codec loop
+- *(client)* apply NO_DELAY to sockets
+- delayed drop after request taken
+- try-enque registers interest in response
+- allow deprecated ring backend
+- Hold multiple wakers for IO tasks
+- Connection drvier no longer panics
+- graceful shutdown signal handling
+
 ## [0.5.1](https://github.com/alexrudy/chateau/compare/v0.5.0...v0.5.1) - 2026-12-10
 
 ### Fixed
