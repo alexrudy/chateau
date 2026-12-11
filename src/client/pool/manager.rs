@@ -1065,4 +1065,215 @@ mod tests {
             .unwrap();
         assert!(conn_b.is_open());
     }
+
+    /// Preemption as seen through [`ConnectionManagerService`], which takes the
+    /// request back from the checkout once it resolves.
+    mod preemption {
+        use std::collections::VecDeque;
+        use std::task::{Context, Poll};
+
+        use parking_lot::Mutex;
+        use tokio::sync::{mpsc, oneshot};
+        use tower::Service as _;
+
+        use super::*;
+        use crate::BoxFuture;
+        use crate::client::conn::protocol::mock::{MockError, MockResponse};
+        use crate::client::conn::stream::mock::StreamID;
+        use crate::client::pool::Pooled;
+        use crate::client::pool::service::ConnectionManagerService;
+
+        /// A cloneable transport where each connection attempt waits until the
+        /// test sends it a stream.
+        #[derive(Clone, Default)]
+        struct GatedTransport {
+            gates: Arc<Mutex<VecDeque<oneshot::Receiver<MockStream>>>>,
+        }
+
+        impl GatedTransport {
+            /// Add a gate for the next connection attempt which doesn't have one.
+            fn gate(&self) -> oneshot::Sender<MockStream> {
+                let (tx, rx) = oneshot::channel();
+                self.gates.lock().push_back(rx);
+                tx
+            }
+
+            /// Gates which no connection attempt has claimed yet.
+            fn unclaimed(&self) -> usize {
+                self.gates.lock().len()
+            }
+
+            /// Number of handles to this transport. A connector holds one until
+            /// it calls `connect`.
+            fn handles(&self) -> usize {
+                Arc::strong_count(&self.gates)
+            }
+        }
+
+        impl tower::Service<&MockRequest> for GatedTransport {
+            type Response = MockStream;
+            type Error = MockConnectionError;
+            type Future = BoxFuture<'static, Result<MockStream, MockConnectionError>>;
+
+            fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _: &MockRequest) -> Self::Future {
+                let gate = self.gates.lock().pop_front().expect("unexpected connect");
+                Box::pin(async move { gate.await.map_err(|_| MockConnectionError) })
+            }
+        }
+
+        type TestManager = ConnectionManager<MockSender, MockRequest>;
+
+        /// A service using `manager`, which reports the ID of the connection used
+        /// for each request.
+        fn service(
+            manager: &TestManager,
+            transport: &GatedTransport,
+        ) -> (
+            impl tower::Service<
+                MockRequest,
+                Response = MockResponse,
+                Error: std::fmt::Debug,
+                Future: Send,
+            >,
+            mpsc::UnboundedReceiver<StreamID>,
+        ) {
+            let (used_tx, used_rx) = mpsc::unbounded_channel();
+            let inner = tower::service_fn(
+                move |(conn, _): (Pooled<MockSender, MockRequest>, MockRequest)| {
+                    used_tx.send(conn.id()).unwrap();
+                    std::future::ready(Ok::<_, MockError>(MockResponse))
+                },
+            );
+
+            let mut service = ConnectionManagerService::new(
+                transport.clone(),
+                MockProtocol::new(false),
+                inner,
+                ConnectionManagerConfig::default(),
+            );
+            service.manager = Some(manager.clone());
+            (service, used_rx)
+        }
+
+        fn manager(max_connecting_per_host: Option<usize>) -> TestManager {
+            ConnectionManager::new(ConnectionManagerConfig {
+                continue_after_preemption: true,
+                max_connecting_per_host,
+                ..Default::default()
+            })
+        }
+
+        /// Hand a connection to the manager, as if another request had just
+        /// finished with it.
+        fn return_connection(manager: &TestManager) -> StreamID {
+            let connection = MockSender::single();
+            let id = connection.id();
+            let mut inner = manager.inner.lock();
+            let weak = inner.downgrade();
+            inner.push(connection, &weak);
+            id
+        }
+
+        async fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !condition() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        }
+
+        #[tokio::test]
+        async fn started_attempt_continues_in_background() {
+            let transport = GatedTransport::default();
+            let gate = transport.gate();
+            let manager = manager(None);
+            let (mut service, mut used) = service(&manager, &transport);
+
+            let mut response = Box::pin(service.call(MockRequest));
+            assert!(futures::poll!(&mut response).is_pending());
+            assert_eq!(transport.unclaimed(), 0, "attempt should have started");
+
+            let returned = return_connection(&manager);
+            response.await.unwrap();
+            assert_eq!(used.recv().await, Some(returned));
+
+            // Empty the pool, so anything found there later came from the
+            // background attempt. The returned connection is in there twice:
+            // `MockSender` leaves a clone idle, and the request gives its own back.
+            wait_for("the returned connection to be idle", || {
+                manager.inner.lock().idle.len() == 2
+            })
+            .await;
+            while manager.inner.lock().pop().is_some() {}
+
+            assert!(
+                gate.send(MockStream::single()).is_ok(),
+                "preempted connection attempt was dropped"
+            );
+            wait_for("the background connection to join the pool", || {
+                manager.inner.lock().idle.len() == 1
+            })
+            .await;
+        }
+
+        /// Before `Transport::connect` is called, the attempt still needs the
+        /// request, so preemption has to cancel it.
+        #[tokio::test]
+        async fn unstarted_attempt_is_cancelled() {
+            let transport = GatedTransport::default();
+            let manager = manager(Some(1));
+            let (mut service, mut used) = service(&manager, &transport);
+
+            // Take the only permit so the attempt can't start.
+            let permits = manager.inner.lock().connecting_permits.clone().unwrap();
+            let _permit = permits.try_acquire_owned().unwrap();
+            let handles = transport.handles();
+
+            let mut response = Box::pin(service.call(MockRequest));
+            assert!(futures::poll!(&mut response).is_pending());
+            assert_eq!(transport.handles(), handles + 1);
+
+            let returned = return_connection(&manager);
+            response.await.unwrap();
+            assert_eq!(used.recv().await, Some(returned));
+
+            assert_eq!(
+                transport.handles(),
+                handles,
+                "attempt which can never start should have been dropped"
+            );
+        }
+
+        /// A caller giving up is different from preemption: the checkout still
+        /// has the request, so even an unstarted attempt can continue.
+        #[tokio::test]
+        async fn unstarted_attempt_continues_when_caller_gives_up() {
+            let transport = GatedTransport::default();
+            let gate = transport.gate();
+            let manager = manager(Some(1));
+            let (mut service, _used) = service(&manager, &transport);
+
+            let permits = manager.inner.lock().connecting_permits.clone().unwrap();
+            let permit = permits.try_acquire_owned().unwrap();
+
+            let mut response = Box::pin(service.call(MockRequest));
+            assert!(futures::poll!(&mut response).is_pending());
+            assert_eq!(transport.unclaimed(), 1, "attempt should not have started");
+            drop(response);
+
+            drop(permit);
+            wait_for("the attempt to start", || transport.unclaimed() == 0).await;
+            assert!(gate.send(MockStream::single()).is_ok());
+            wait_for("the connection to join the pool", || {
+                manager.inner.lock().idle.len() == 1
+            })
+            .await;
+        }
+    }
 }
