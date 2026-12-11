@@ -439,7 +439,7 @@ pub mod future {
                                 let stream =
                                     stream.take().expect("stream is present while loading");
 
-                                match TlsStream::try_new(stream, &domain, config.clone()) {
+                                match TlsStream::try_new(stream, domain, config.clone()) {
                                     Ok(stream) => State::Handshake { stream },
                                     Err(e) => State::Error {
                                         error: TlsConnectionError::InvalidDomain(e.0),
