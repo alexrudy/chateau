@@ -37,6 +37,11 @@ impl<IO> fmt::Debug for State<IO> {
     }
 }
 
+/// An error indicating an invalid domain was provided for TLS.
+#[derive(Debug, thiserror::Error)]
+#[error("Invalid domain: {0}")]
+pub struct InvalidDomain(pub(crate) String);
+
 /// A TLS stream, generic over the underlying IO.
 ///
 /// This stream implements a delayed handshake by default, where
@@ -89,20 +94,29 @@ where
     IO: HasConnectionInfo + AsyncRead + AsyncWrite + Unpin,
     IO::Addr: Clone,
 {
-    /// Create a new TLS stream from the given IO, with a domain name and TLS configuration.
-    pub fn new(stream: IO, hostname: &str, config: Arc<ClientConfig>) -> Self {
+    /// Tries to create a new TLS stream from the given IO, with a domain name and TLS configuration.
+    pub fn try_new(
+        stream: IO,
+        hostname: &str,
+        config: Arc<ClientConfig>,
+    ) -> Result<Self, InvalidDomain> {
         let server_name = rustls::pki_types::ServerName::try_from(hostname)
-            .expect("should be valid dns name")
+            .map_err(|_| InvalidDomain(hostname.into()))?
             .to_owned();
 
         let info = stream.info();
         let connect = tokio_rustls::TlsConnector::from(config).connect(server_name, stream);
 
-        Self {
+        Ok(Self {
             state: State::Handshake(Box::new(connect)),
             info,
             tls: None,
-        }
+        })
+    }
+
+    /// Create a new TLS stream from the given IO, with a domain name and TLS configuration.
+    pub fn new(stream: IO, hostname: &str, config: Arc<ClientConfig>) -> Self {
+        Self::try_new(stream, hostname, config).expect("should be valid dns name")
     }
 }
 
@@ -119,7 +133,8 @@ impl TlsStream<TcpStream> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "No addresses available"))?;
 
         let stream = TcpStream::connect(addr).await?;
-        Ok(Self::new(stream, domain, config))
+        Self::try_new(stream, domain, config)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid domain for TLS"))
     }
 }
 
@@ -209,5 +224,24 @@ where
             State::Handshake(_) => Poll::Ready(Ok(())),
             State::Streaming(ref mut stream) => Pin::new(stream).poll_shutdown(cx),
         }
+    }
+}
+
+#[cfg(all(test, any(feature = "tls-ring", feature = "tls-aws-lc")))]
+mod test {
+    use super::*;
+    use crate::client::try_default_tls_config;
+
+    #[tokio::test]
+    async fn connect_with_invalid_domain_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = Arc::new(try_default_tls_config().unwrap());
+
+        let error = TlsStream::connect(addr, "not a hostname", config)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 }

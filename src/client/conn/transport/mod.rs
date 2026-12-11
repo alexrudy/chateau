@@ -105,6 +105,10 @@ pub enum TlsConnectionError<E> {
     #[error("No domain found in URI")]
     NoDomain,
 
+    /// The request domain was not valid
+    #[error("Invalid domain: {0}")]
+    InvalidDomain(String),
+
     /// The TLS feature is disabled, but TLS was requested.
     #[error("TLS is not enabled, can't connect to https")]
     TlsDisabled,

@@ -95,6 +95,11 @@ pub struct TlsRequest<R> {
 }
 
 impl<R> TlsRequest<R> {
+    /// Build a new request
+    pub fn new(request: R, domain: Option<String>) -> Self {
+        Self { request, domain }
+    }
+
     /// Returns true if the request should be sent over TLS.
     pub fn use_tls(&self) -> bool {
         self.domain.is_some()
@@ -126,11 +131,6 @@ impl<R> TlsRequest<R> {
             request,
             domain: None,
         }
-    }
-
-    /// Build a new request
-    pub fn new(request: R, domain: Option<String>) -> Self {
-        Self { request, domain }
     }
 }
 
@@ -399,9 +399,14 @@ pub mod future {
                                     domain,
                                 },
                                 _ => match config.load() {
-                                    Ok(config) => State::Handshake {
-                                        stream: TlsStream::new(stream, &domain, config.clone()),
-                                    },
+                                    Ok(config) => {
+                                        match TlsStream::try_new(stream, &domain, config.clone()) {
+                                            Ok(stream) => State::Handshake { stream },
+                                            Err(e) => State::Error {
+                                                error: TlsConnectionError::InvalidDomain(e.0),
+                                            },
+                                        }
+                                    }
                                     Err(error) => State::Error {
                                         error: TlsConnectionError::Config(error),
                                     },
@@ -433,8 +438,12 @@ pub mod future {
                             Ok(config) => {
                                 let stream =
                                     stream.take().expect("stream is present while loading");
-                                State::Handshake {
-                                    stream: TlsStream::new(stream, domain, config),
+
+                                match TlsStream::try_new(stream, &domain, config.clone()) {
+                                    Ok(stream) => State::Handshake { stream },
+                                    Err(e) => State::Error {
+                                        error: TlsConnectionError::InvalidDomain(e.0),
+                                    },
                                 }
                             }
                             Err(error) => State::Error {
@@ -538,5 +547,77 @@ mod test {
             runtime.block_on(connect_loads_config());
             runtime.block_on(tokio::task::LocalSet::new().run_until(connect_loads_config()));
         }
+    }
+
+    /// Connect `transport` to a server which accepts and immediately hangs up.
+    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+    async fn connect_and_hang_up<S, R>(
+        transport: &mut S,
+        request: R,
+        incoming: &mut crate::stream::duplex::DuplexIncoming,
+    ) -> Result<S::Response, S::Error>
+    where
+        S: tower::Service<R>,
+    {
+        use futures::StreamExt as _;
+
+        let connect = transport.call(request);
+        let (result, ()) = tokio::join!(connect, async {
+            drop(incoming.next().await);
+        });
+        result
+    }
+
+    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+    #[tokio::test]
+    async fn invalid_domain_is_an_error() {
+        let (client, mut incoming) = crate::stream::duplex::pair();
+        let config = Arc::new(try_default_tls_config().unwrap());
+        let mut transport = TlsTransport::new(DuplexTransport::new(1024, client), config);
+
+        let request = TlsRequest::new(&(), Some("not a hostname".into()));
+        let result = connect_and_hang_up(&mut transport, request, &mut incoming).await;
+
+        assert!(
+            matches!(&result, Err(TlsConnectionError::InvalidDomain(d)) if d == "not a hostname"),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    /// The first connection with a default config takes a separate path, which
+    /// waits for the config to load before creating the TLS stream.
+    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+    #[tokio::test]
+    async fn invalid_domain_is_an_error_while_loading_default_config() {
+        let (client, mut incoming) = crate::stream::duplex::pair();
+        let mut transport = TlsTransport::with_default_config(DuplexTransport::new(1024, client));
+        assert!(transport.config.get().is_none());
+
+        let request = TlsRequest::new(&(), Some("not a hostname".into()));
+        let result = connect_and_hang_up(&mut transport, request, &mut incoming).await;
+
+        assert!(
+            matches!(&result, Err(TlsConnectionError::InvalidDomain(d)) if d == "not a hostname"),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+    #[tokio::test]
+    async fn invalid_static_host_is_an_error() {
+        let (client, mut incoming) = crate::stream::duplex::pair();
+        let config = Arc::new(try_default_tls_config().unwrap());
+        let mut transport = StaticHostTlsTransport::new(
+            DuplexTransport::new(1024, client),
+            config,
+            "not a hostname",
+        );
+
+        let result = connect_and_hang_up(&mut transport, &(), &mut incoming).await;
+
+        assert!(
+            matches!(&result, Err(TlsConnectionError::InvalidDomain(d)) if d == "not a hostname"),
+            "unexpected result: {result:?}"
+        );
     }
 }
