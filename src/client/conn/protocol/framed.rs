@@ -245,7 +245,7 @@ where
     C::Error: From<io::Error> + std::error::Error + Send + Sync + 'static,
 {
     fn is_open(&self) -> bool {
-        true
+        !self.inner.closed.load(Ordering::Relaxed)
     }
 
     fn can_share(&self) -> bool {
@@ -641,6 +641,10 @@ impl Wake for ReadWaiters {
     }
 }
 
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "Connection closed")
+}
+
 struct InnerProtocol<C, Req, Res>
 where
     Res: Tagged,
@@ -652,6 +656,19 @@ where
     codec: Arc<Mutex<Pin<Box<C>>>>,
     ready: AtomicBool,
     response: PhantomData<fn() -> Res>,
+    closed: AtomicBool,
+}
+
+impl<C, Req, Res> InnerProtocol<C, Req, Res>
+where
+    Res: Tagged,
+{
+    /// Sets the closed flag and wakes all pending tasks.
+    fn set_closed(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        Arc::clone(&self.readers).wake();
+        self.inbox.wake_all();
+    }
 }
 
 impl<C, Req, Res> InnerProtocol<C, Req, Res>
@@ -838,6 +855,10 @@ where
                 return Poll::Ready(Ok(message));
             }
 
+            if self.closed.load(Ordering::Relaxed) {
+                return Poll::Ready(Err(closed().into()));
+            }
+
             trace!("poll response recv");
             match self.poll_next(io_cx) {
                 Poll::Ready(Some(Ok(message))) => {
@@ -846,14 +867,12 @@ where
                     self.inbox.recieve(message);
                 }
                 Poll::Ready(Some(Err(e))) => {
+                    self.set_closed();
                     return Poll::Ready(Err(e));
                 }
                 Poll::Ready(None) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "Connection closed",
-                    )
-                    .into()));
+                    self.set_closed();
+                    return Poll::Ready(Err(closed().into()));
                 }
                 Poll::Pending => break,
             }
@@ -921,10 +940,12 @@ where
                 }
                 Poll::Ready(Some(Err(error))) => {
                     trace!("Connection driver encountered stream error");
+                    self.set_closed();
                     return Poll::Ready(Err(error));
                 }
                 Poll::Ready(None) => {
                     trace!("Finished polling connection driver, stream ended");
+                    self.set_closed();
                     return Poll::Ready(Ok(()));
                 }
                 Poll::Pending => {
@@ -952,6 +973,7 @@ where
             ready: AtomicBool::new(false),
             codec: Arc::new(Mutex::new(Box::pin(codec))),
             response: Default::default(),
+            closed: AtomicBool::new(false),
         }
     }
 }
@@ -1027,6 +1049,16 @@ where
             Inflight::Tombstone => None,
         }) {
             waker.wake_by_ref();
+        }
+    }
+
+    /// Wakes all pending tasks
+    fn wake_all(&self) {
+        let inbox = self.items.lock();
+        for inflight in inbox.values() {
+            if let Inflight::Pending(waker) = inflight {
+                waker.wake_by_ref();
+            }
         }
     }
 
@@ -1475,7 +1507,7 @@ mod tests {
 
         /// A codec which, like real IO, wakes only the most recent task to poll it.
         /// [`MockCodec`] never wakes anything, so it can't reproduce lost wakeups.
-        struct ChannelCodec(mpsc::UnboundedReceiver<Result<TestResponse, io::Error>>);
+        pub(super) struct ChannelCodec(mpsc::UnboundedReceiver<Result<TestResponse, io::Error>>);
 
         impl Sink<TestRequest> for ChannelCodec {
             type Error = io::Error;
@@ -1508,23 +1540,23 @@ mod tests {
             }
         }
 
-        type Peer = mpsc::UnboundedSender<Result<TestResponse, io::Error>>;
-        type Connection = FramedConnection<ChannelCodec, TestRequest, TestResponse>;
-        type Response = ResponseFuture<ChannelCodec, TestRequest, TestResponse>;
+        pub(super) type Peer = mpsc::UnboundedSender<Result<TestResponse, io::Error>>;
+        pub(super) type Connection = FramedConnection<ChannelCodec, TestRequest, TestResponse>;
+        pub(super) type Response = ResponseFuture<ChannelCodec, TestRequest, TestResponse>;
 
-        fn connection() -> (Connection, Peer) {
+        pub(super) fn connection() -> (Connection, Peer) {
             let (peer, rx) = mpsc::unbounded();
             (FramedConnection::new(ChannelCodec(rx)), peer)
         }
 
-        fn request(id: u32) -> TestRequest {
+        pub(super) fn request(id: u32) -> TestRequest {
             TestRequest {
                 id,
                 data: "request".to_string(),
             }
         }
 
-        fn reply(peer: &Peer, id: u32) {
+        pub(super) fn reply(peer: &Peer, id: u32) {
             peer.unbounded_send(Ok(TestResponse {
                 id,
                 result: "response".to_string(),
@@ -1534,7 +1566,7 @@ mod tests {
 
         /// A response future which, like a task on an executor, is only polled
         /// again after it has been woken.
-        struct Task {
+        pub(super) struct Task {
             future: Response,
             wake: Arc<WakeFlag>,
         }
@@ -1550,7 +1582,7 @@ mod tests {
 
         impl Task {
             /// Create the task and poll it once, which sends the request.
-            fn start(connection: &Connection, id: u32) -> Self {
+            pub(super) fn start(connection: &Connection, id: u32) -> Self {
                 let mut task = Self {
                     future: connection.send(request(id)),
                     wake: Default::default(),
@@ -1569,7 +1601,7 @@ mod tests {
             }
 
             /// Poll only if woken.
-            fn run_if_woken(&mut self) -> Poll<io::Result<TestResponse>> {
+            pub(super) fn run_if_woken(&mut self) -> Poll<io::Result<TestResponse>> {
                 if self.take_wake() {
                     self.poll()
                 } else {
@@ -1648,6 +1680,222 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(response.id, 1);
+        }
+    }
+
+    /// Reproductions for #98: when the connection closes, every pending request
+    /// must be told, not just the one which observes it.
+    mod connection_closed {
+        use super::lost_wakeup::{Connection, Peer, Task, connection, reply, request};
+        use super::*;
+        use std::time::Duration;
+
+        fn assert_failed(task: &mut Task, name: &str) {
+            assert!(
+                matches!(task.run_if_woken(), Poll::Ready(Err(_))),
+                "{name} request was never told the connection closed"
+            );
+        }
+
+        /// Send an error, after which the stream is only ever `Pending`, since
+        /// the peer is still there.
+        fn fail_stream(peer: &Peer) {
+            peer.unbounded_send(Err(io::ErrorKind::ConnectionReset.into()))
+                .unwrap();
+        }
+
+        /// The stream won't report anything more, so a new request can only
+        /// fail if the connection remembers the error.
+        fn assert_marked_closed(connection: &Connection) {
+            assert!(
+                connection.inner.closed.load(Ordering::Relaxed),
+                "connection was not marked closed"
+            );
+            let mut later = connection.send(request(99));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                matches!(Pin::new(&mut later).poll(&mut cx), Poll::Ready(Err(_))),
+                "request sent after the error did not fail"
+            );
+        }
+
+        /// The reproduction from the issue, on a real executor.
+        #[tokio::test]
+        async fn spawned_requests_both_fail() {
+            let (connection, peer) = connection();
+
+            let first = tokio::spawn(connection.send(request(1)));
+            tokio::task::yield_now().await;
+            let second = tokio::spawn(connection.send(request(2)));
+            tokio::task::yield_now().await;
+
+            drop(peer);
+
+            for (name, handle) in [("first", first), ("second", second)] {
+                let error = tokio::time::timeout(Duration::from_secs(1), handle)
+                    .await
+                    .unwrap_or_else(|_| panic!("{name} request hung"))
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            }
+        }
+
+        #[test]
+        fn every_pending_request_fails_on_eof() {
+            let (connection, peer) = connection();
+            let mut first = Task::start(&connection, 1);
+            let mut second = Task::start(&connection, 2);
+            let mut third = Task::start(&connection, 3);
+
+            drop(peer);
+
+            assert_failed(&mut first, "first");
+            assert_failed(&mut second, "second");
+            assert_failed(&mut third, "third");
+        }
+
+        #[test]
+        fn every_pending_request_fails_on_stream_error() {
+            let (connection, peer) = connection();
+            let mut first = Task::start(&connection, 1);
+            let mut second = Task::start(&connection, 2);
+
+            fail_stream(&peer);
+
+            // Only the request which reads the error gets it.
+            assert!(matches!(
+                first.run_if_woken(),
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset
+            ));
+            assert_failed(&mut second, "second");
+            assert_marked_closed(&connection);
+        }
+
+        /// The pool uses `is_open` to decide whether a connection can be reused.
+        #[test]
+        fn is_open_until_the_connection_closes() {
+            let (connection, peer) = connection();
+            assert!(PoolableConnection::<TestRequest>::is_open(&connection));
+
+            let mut task = Task::start(&connection, 1);
+            assert!(PoolableConnection::<TestRequest>::is_open(&connection));
+
+            drop(peer);
+            assert_failed(&mut task, "pending");
+            assert!(!PoolableConnection::<TestRequest>::is_open(&connection));
+        }
+
+        /// A response which arrived before the close is still delivered.
+        #[test]
+        fn response_received_before_eof_is_delivered() {
+            let (connection, peer) = connection();
+            let mut first = Task::start(&connection, 1);
+            let mut second = Task::start(&connection, 2);
+
+            reply(&peer, 1);
+            drop(peer);
+
+            // The second request reads both the response and the EOF.
+            assert_failed(&mut second, "second");
+            assert!(matches!(
+                first.run_if_woken(),
+                Poll::Ready(Ok(TestResponse { id: 1, .. }))
+            ));
+        }
+
+        #[test]
+        fn every_pending_request_fails_when_driver_sees_eof() {
+            let (connection, peer) = connection();
+            let mut first = Task::start(&connection, 1);
+            let mut second = Task::start(&connection, 2);
+
+            let mut driver = connection.driver().into_future();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+
+            drop(peer);
+            assert!(matches!(
+                Pin::new(&mut driver).poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            drop(driver);
+
+            assert_failed(&mut first, "first");
+            assert_failed(&mut second, "second");
+        }
+
+        #[test]
+        fn every_pending_request_fails_when_driver_sees_stream_error() {
+            let (connection, peer) = connection();
+            let mut first = Task::start(&connection, 1);
+            let mut second = Task::start(&connection, 2);
+
+            let mut driver = connection.driver().into_future();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+
+            fail_stream(&peer);
+            assert!(matches!(
+                Pin::new(&mut driver).poll(&mut cx),
+                Poll::Ready(Err(_))
+            ));
+            drop(driver);
+
+            assert_failed(&mut first, "first");
+            assert_failed(&mut second, "second");
+            assert_marked_closed(&connection);
+        }
+
+        /// Requests handed to a running driver are never polled for a response
+        /// until something wakes them, so the driver has to wake them all.
+        #[test]
+        fn requests_sent_by_running_driver_fail_on_eof() {
+            let (connection, peer) = connection();
+            let mut driver = connection.driver().into_future();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+
+            let mut first = Task::start(&connection, 1);
+            assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+            let mut second = Task::start(&connection, 2);
+            assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+
+            drop(peer);
+            assert!(matches!(
+                Pin::new(&mut driver).poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            drop(driver);
+
+            assert_failed(&mut first, "first");
+            assert_failed(&mut second, "second");
+        }
+
+        /// A request still waiting in the send queue when the driver exits has
+        /// to be told too.
+        #[test]
+        fn queued_request_fails_when_driver_sees_eof() {
+            let (connection, peer) = connection();
+            let mut driver = connection.driver().into_future();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+
+            // The driver holds the codec, so the first request fills the send
+            // queue and the second waits for room.
+            let mut first = Task::start(&connection, 1);
+            let mut second = Task::start(&connection, 2);
+
+            drop(peer);
+            // The driver sends the first request, then reads the EOF.
+            assert!(matches!(
+                Pin::new(&mut driver).poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            drop(driver);
+
+            assert_failed(&mut first, "sent");
+            assert_failed(&mut second, "queued");
         }
     }
 
