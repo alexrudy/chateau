@@ -59,6 +59,14 @@
 //! dropped, and the connection resolves to the error.
 //!
 //! To tell the client about a failure, have the service return it as a response.
+//!
+//! # Read errors
+//!
+//! By default, an error reading a request closes the connection, since a byte
+//! stream usually can't be resynchronized after bad input. Datagram transports
+//! are different: each message is independent, and one socket serves many
+//! peers. Use [`FramedConnection::skip_read_errors`] there, so that a bad
+//! datagram doesn't stop the server.
 
 use std::fmt;
 use std::pin::Pin;
@@ -189,6 +197,7 @@ where
     /// An error from the service on a pipelined connection, held while the
     /// connection closes.
     failed: Option<S::Error>,
+    skip_read_errors: bool,
 }
 
 impl<S, F, Req> FramedConnection<S, F, Req>
@@ -205,7 +214,26 @@ where
             tasks: PendingTasks::new(multiplex),
             cancelled: false,
             failed: None,
+            skip_read_errors: false,
         }
+    }
+
+    /// Log and skip errors from reading requests, instead of closing the
+    /// connection.
+    ///
+    /// This is meant for datagram transports like UDP. It applies to every
+    /// error the stream yields, and the stream must be able to make progress
+    /// afterwards. In particular, [`UdpFramed`] keeps its buffer after a
+    /// decoding error, so the [`Decoder`] must consume the bad input when it
+    /// returns an error, or it will be given the same bytes again.
+    ///
+    /// [`Framed`] ends its stream after an error, so this does not keep a
+    /// connection using it open.
+    ///
+    /// [`UdpFramed`]: https://docs.rs/tokio-util/latest/tokio_util/udp/struct.UdpFramed.html
+    pub fn skip_read_errors(mut self) -> Self {
+        self.skip_read_errors = true;
+        self
     }
 
     /// Get the number of in-flight requests for this connection
@@ -245,12 +273,14 @@ where
 
 enum ReadAction {
     Spawned,
+    Skipped,
     Terminated,
 }
 
 impl<S, F, Req> FramedConnection<S, F, Req>
 where
     S: tower::Service<Req>,
+    S::Error: fmt::Display,
     F: Stream<Item = Result<Req, S::Error>>,
 {
     fn poll_read(
@@ -272,6 +302,10 @@ where
                 Ok(ReadAction::Spawned).into()
             }
 
+            Some(Err(error)) if *this.skip_read_errors => {
+                warn!("Skipping read error: {error}");
+                Ok(ReadAction::Skipped).into()
+            }
             Some(Err(error)) => {
                 debug!("Codec Error");
                 Err(error).into()
@@ -362,6 +396,12 @@ where
                     }
 
                     Poll::Ready(Ok(ReadAction::Spawned)) => {}
+                    Poll::Ready(Ok(ReadAction::Skipped)) => {
+                        // Yield, so that a stream which only returns errors
+                        // can't starve other tasks.
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
                     Poll::Ready(Err(error)) => {
                         debug!("Read error: {error}");
                         return Err(error).into();
@@ -396,10 +436,12 @@ where
 mod tests {
     use std::time::Duration;
 
+    use futures::{SinkExt as _, StreamExt as _};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio_util::codec::{LinesCodec, LinesCodecError};
 
     use super::*;
+    use crate::framed::Joined;
 
     /// Echo each line, except for `fail`, which returns an error.
     async fn echo_or_fail(line: String) -> Result<String, LinesCodecError> {
@@ -453,6 +495,45 @@ mod tests {
         // since it would be read as the response to the failed request.
         assert_eq!(output, "first\n");
         assert!(result.unwrap_err().to_string().contains("request failed"));
+    }
+
+    /// Serve a stream which yields an error between two requests.
+    async fn serve_with_read_error(skip: bool) -> (Vec<String>, Result<(), LinesCodecError>) {
+        let requests = futures::stream::iter([
+            Ok("first".to_string()),
+            Err(io::Error::other("bad datagram").into()),
+            Ok("second".to_string()),
+        ]);
+        let (tx, rx) = futures::channel::mpsc::unbounded::<String>();
+        let responses = tx.sink_map_err(|error| LinesCodecError::from(io::Error::other(error)));
+
+        let mut connection = FramedConnection::new(
+            tower::service_fn(echo_or_fail),
+            Joined::new(requests, responses),
+            true,
+        );
+        if skip {
+            connection = connection.skip_read_errors();
+        }
+
+        let result = connection.await;
+        (rx.collect().await, result)
+    }
+
+    #[tokio::test]
+    async fn read_error_closes_connection_by_default() {
+        let (responses, result) = serve_with_read_error(false).await;
+
+        assert_eq!(responses, ["first"]);
+        assert!(result.unwrap_err().to_string().contains("bad datagram"));
+    }
+
+    #[tokio::test]
+    async fn read_error_can_be_skipped() {
+        let (responses, result) = serve_with_read_error(true).await;
+
+        assert_eq!(responses, ["first", "second"]);
+        assert!(result.is_ok());
     }
 
     #[tokio::test]
