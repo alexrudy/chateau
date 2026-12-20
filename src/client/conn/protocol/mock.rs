@@ -115,6 +115,7 @@ pub struct MockProtocol {
     multiplex: bool,
     multiplex_ready: Option<bool>,
     fail_ready: bool,
+    pending_ready: usize,
     fail_handshake: bool,
     _private: (),
 }
@@ -126,6 +127,7 @@ impl MockProtocol {
             multiplex,
             multiplex_ready: None,
             fail_ready: false,
+            pending_ready: 0,
             fail_handshake: false,
             _private: (),
         }
@@ -152,6 +154,14 @@ impl MockProtocol {
         self
     }
 
+    /// Makes [`Protocol::poll_ready`] return `Pending` the given number of
+    /// times (waking the task each time) before reporting ready, simulating
+    /// a protocol that is not immediately able to accept a connection.
+    pub fn with_ready_pending(mut self, polls: usize) -> Self {
+        self.pending_ready = polls;
+        self
+    }
+
     /// Makes the handshake future returned by [`Protocol::connect`] resolve
     /// to an error, simulating a protocol that fails during the handshake
     /// itself, after the transport has already connected.
@@ -169,10 +179,15 @@ impl tower::Service<MockStream> for MockProtocol {
 
     fn poll_ready(
         &mut self,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
         if self.fail_ready {
             return std::task::Poll::Ready(Err(MockError));
+        }
+        if self.pending_ready > 0 {
+            self.pending_ready -= 1;
+            cx.waker().wake_by_ref();
+            return std::task::Poll::Pending;
         }
         std::task::Poll::Ready(Ok(()))
     }
