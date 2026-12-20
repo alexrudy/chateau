@@ -192,12 +192,11 @@ where
             .expect("Request unavailalbe after polling")
     }
 
-    /// Unwrap the connector returning just the inner request.
+    /// Consume a connector which has not yet been polled, returning just
+    /// the request it was created with.
     #[track_caller]
-    pub(crate) fn take_request_unpinned(&mut self) -> R {
-        self.request
-            .take()
-            .expect("Request unavailalbe after polling")
+    pub(crate) fn into_request(self) -> R {
+        self.request.expect("Request unavailable after polling")
     }
 
     /// True if this attempt can be driven to completion: either it still
