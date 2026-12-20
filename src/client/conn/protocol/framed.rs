@@ -484,15 +484,16 @@ where
         let _span = tracing::trace_span!("driver.poll").entered();
 
         let pc = self.as_mut().project();
-        let codec = {
-            if pc.codec.is_none() {
-                *pc.codec = Some(pc.inner.codec.lock_arc());
-            }
-            pc.codec.as_mut().unwrap()
-        };
+        let codec = pc
+            .codec
+            .get_or_insert_with(|| pc.inner.codec.lock_arc())
+            .as_mut();
 
         let out = ready!(pc.inner.poll_drive_connection(cx, codec));
+
+        // Drop the lock after we've gotten a result.
         pc.codec.take();
+
         Poll::Ready(out)
     }
 }
@@ -897,7 +898,7 @@ where
     fn poll_drive_connection(
         &self,
         cx: &mut Context<'_>,
-        codec: &mut Pin<Box<C>>,
+        mut codec: Pin<&mut C>,
     ) -> Poll<Result<(), C::Error>> {
         trace!("polling connection driver");
         loop {
