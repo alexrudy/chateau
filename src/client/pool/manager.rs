@@ -315,7 +315,7 @@ where
                 };
 
                 trace!("waiter closed, continuing");
-                connection = pooled.take().unwrap();
+                connection = pooled.take();
             }
         }
 
