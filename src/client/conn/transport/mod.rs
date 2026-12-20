@@ -182,7 +182,7 @@ mod oneshot {
                 match this.state.as_mut().project() {
                     OneshotStateProj::Pending { transport } => {
                         ready!(transport.poll_ready(cx))?;
-                        let fut = transport.connect(&this.request);
+                        let fut = transport.connect(this.request);
                         this.state.set(OneshotState::Ready(fut));
                     }
                     OneshotStateProj::Ready(fut) => {

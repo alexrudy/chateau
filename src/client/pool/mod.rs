@@ -265,7 +265,9 @@ where
     R: Send + 'static,
 {
     fn take(mut self) -> C {
-        self.connection.take().expect("connection only taken on Drop")
+        self.connection
+            .take()
+            .expect("connection only taken on Drop")
     }
 }
 
