@@ -458,6 +458,7 @@ fn server_accepts_all_queued_connections_in_one_poll() {
     assert!(server.poll().is_pending());
 
     assert_eq!(h.executor.running(), 3);
+    h.executor.run();
     for (id, connection) in connections.iter().enumerate() {
         // Each stream is served by the service which was made for it.
         assert_eq!(connection.served_by(), Some(id));
@@ -473,6 +474,7 @@ fn server_is_woken_by_a_new_connection() {
     let connection = h.dialer.connect();
     assert_eq!(server.wakes(), 1);
     assert!(server.poll().is_pending());
+    h.executor.run();
     assert!(connection.is_served());
 }
 
@@ -483,11 +485,12 @@ fn server_waits_for_make_service_to_be_ready_before_accepting() {
     let connection = h.dialer.connect();
 
     assert!(server.poll().is_pending());
-    assert!(!connection.is_served());
+    assert_eq!(h.executor.running(), 0);
 
     h.make.update(|make| make.not_ready = false);
     assert_eq!(server.wakes(), 1);
     assert!(server.poll().is_pending());
+    h.executor.run();
     assert!(connection.is_served());
 }
 
@@ -504,19 +507,19 @@ fn server_checks_readiness_before_each_accept() {
 }
 
 #[test]
-fn server_waits_for_the_service_to_be_made() {
+fn server_accepts_while_a_service_is_being_made() {
     let (h, mut server) = serving();
     h.make.update(|make| make.hold_make = true);
     let first = h.dialer.connect();
     let second = h.dialer.connect();
 
     assert!(server.poll().is_pending());
+    assert_eq!(h.executor.running(), 2);
+    h.executor.run();
     assert!(!first.is_served());
-    assert_eq!(h.executor.running(), 0);
 
     h.make.update(|make| make.hold_make = false);
-    assert_eq!(server.wakes(), 1);
-    assert!(server.poll().is_pending());
+    h.executor.run();
     assert!(first.is_served());
     assert!(second.is_served());
 }
@@ -538,13 +541,22 @@ fn server_returns_readiness_errors() {
 }
 
 #[test]
-fn server_returns_make_service_errors() {
+fn server_keeps_running_when_a_service_cannot_be_made() {
     let (h, mut server) = serving();
     h.make.update(|make| make.fail_make = true);
-    let connection = h.dialer.connect();
+    let failing = h.dialer.connect();
 
-    assert_error(server.poll(), "make service: cannot make service");
-    assert!(!connection.is_served());
+    assert!(server.poll().is_pending());
+    h.executor.run();
+    assert_eq!(h.executor.running(), 0);
+    assert!(!failing.is_served());
+    assert!(failing.is_dropped());
+
+    h.make.update(|make| make.fail_make = false);
+    let next = h.dialer.connect();
+    assert!(server.poll().is_pending());
+    h.executor.run();
+    assert!(next.is_served());
 }
 
 #[test]
@@ -559,6 +571,7 @@ fn server_keeps_running_when_a_connection_fails() {
 
     let next = h.dialer.connect();
     assert!(server.poll().is_pending());
+    h.executor.run();
     assert!(next.is_served());
 }
 
@@ -593,6 +606,7 @@ fn builder_produces_a_working_server() {
 
     let connection = dialer.connect();
     assert!(server.poll().is_pending());
+    executor.run();
     assert!(connection.is_served());
     assert_eq!(executor.running(), 1);
 }
@@ -671,6 +685,7 @@ fn graceful_keeps_serving_after_all_connections_close() {
 
     let second = h.dialer.connect();
     assert!(server.poll().is_pending());
+    h.executor.run();
     assert!(second.is_served());
 }
 
@@ -694,12 +709,16 @@ fn graceful_returns_readiness_errors() {
 }
 
 #[test]
-fn graceful_returns_make_service_errors() {
-    let (h, _trigger, mut server) = graceful();
+fn graceful_does_not_wait_for_a_service_which_could_not_be_made() {
+    let (h, trigger, mut server) = graceful();
     h.make.update(|make| make.fail_make = true);
-    h.dialer.connect();
+    let connection = h.dialer.connect();
+    assert!(server.poll().is_pending());
+    h.executor.run();
+    assert!(connection.is_dropped());
 
-    assert_error(server.poll(), "make service: cannot make service");
+    trigger.send(()).unwrap();
+    assert_ok(server.poll());
 }
 
 #[test]
@@ -836,6 +855,8 @@ fn graceful_stops_accepting_once_signalled() {
     open.finish();
     h.executor.run();
     assert_ok(server.poll());
+    // No task was ever spawned for the late connection.
+    assert_eq!(h.executor.running(), 0);
     assert!(!late.is_served());
 }
 
@@ -864,18 +885,16 @@ fn graceful_serves_a_connection_whose_service_is_still_being_made() {
 
     trigger.send(()).unwrap();
     assert!(server.poll().is_pending());
+    h.executor.run();
     assert!(!connection.is_served());
     let late = h.dialer.connect();
-
-    let wakes = server.wakes();
-    h.make.update(|make| make.hold_make = false);
-    assert_eq!(server.wakes(), wakes + 1);
     assert!(server.poll().is_pending());
-    assert!(connection.is_served());
     assert_eq!(h.executor.running(), 1);
 
-    // It is asked to shut down right away, but still gets to finish.
+    // It is asked to shut down once it exists, but still gets to finish.
+    h.make.update(|make| make.hold_make = false);
     h.executor.run();
+    assert!(connection.is_served());
     assert_eq!(connection.shutdowns(), 1);
     assert!(server.poll().is_pending());
 
@@ -1061,6 +1080,8 @@ async fn graceful_timeout_covers_a_service_which_is_never_made() {
     assert!(server.poll().is_pending());
 
     advance(TIMEOUT + TICK).await;
+    assert!(server.poll().is_pending());
+    h.executor.run();
     assert_error(server.poll(), "graceful shutdown timed out");
     assert!(!connection.is_served());
     assert!(connection.is_dropped());
