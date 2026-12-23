@@ -2,9 +2,11 @@ use std::fmt;
 use std::future::{Future, IntoFuture as _};
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use pin_project::pin_project;
+use tower::BoxError;
 use tracing::Span;
 use tracing::debug;
 use tracing::instrument::Instrumented;
@@ -15,13 +17,150 @@ use crate::private::Sealed;
 use crate::rt::Executor;
 use crate::server::{Accept, Connection, MakeServiceRef, Protocol};
 
+/// The error from a single connection task.
+///
+/// These errors are logged, and do not stop the server.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConnectionError<E> {
+    /// The make service could not create a service for this connection.
+    #[error("make service: {0}")]
+    MakeService(#[source] BoxError),
+
+    /// The connection failed while being served.
+    #[error("connection: {0}")]
+    Connection(E),
+}
+
+/// A single connection: waits for the make service to produce a service,
+/// then serves the stream with it.
+///
+/// - `F` is the future returned by the make service.
+/// - `IO` is the accepted stream.
+/// - `P` is the protocol, and `C` is the connection it creates.
+/// - `R` is the request type for the service.
+#[pin_project]
+pub struct Connecting<F, IO, P, C, R> {
+    #[pin]
+    state: ConnectingState<F, IO, P, C>,
+    shutdown: bool,
+    request: PhantomData<fn(R)>,
+}
+
+#[pin_project(project = ConnectingProj, project_replace = ConnectingOwned)]
+enum ConnectingState<F, IO, P, C> {
+    Making {
+        #[pin]
+        future: F,
+        stream: IO,
+        protocol: Arc<P>,
+    },
+    Serving {
+        #[pin]
+        conn: C,
+    },
+    /// The make service failed, and the stream has been dropped.
+    Failed,
+}
+
+impl<F, IO, P, C, R> Connecting<F, IO, P, C, R> {
+    pub(in crate::server) fn new(future: F, stream: IO, protocol: Arc<P>) -> Self {
+        Self {
+            state: ConnectingState::Making {
+                future,
+                stream,
+                protocol,
+            },
+            shutdown: false,
+            request: PhantomData,
+        }
+    }
+}
+
+impl<F, IO, P, C, R> fmt::Debug for Connecting<F, IO, P, C, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connecting").finish()
+    }
+}
+
+impl<F, IO, P, C, R, S, ME> Future for Connecting<F, IO, P, C, R>
+where
+    F: Future<Output = Result<S, ME>>,
+    ME: Into<BoxError>,
+    P: Protocol<S, IO, R, Connection = C>,
+    C: Connection + Future<Output = Result<(), P::Error>>,
+{
+    type Output = Result<(), ConnectionError<P::Error>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+
+        loop {
+            match this.state.as_mut().project() {
+                ConnectingProj::Making { future, .. } => {
+                    let result = ready!(future.poll(cx));
+                    let ConnectingOwned::Making {
+                        stream, protocol, ..
+                    } = this.state.as_mut().project_replace(ConnectingState::Failed)
+                    else {
+                        unreachable!("state was just matched");
+                    };
+
+                    let service =
+                        result.map_err(|error| ConnectionError::MakeService(error.into()))?;
+                    this.state.set(ConnectingState::Serving {
+                        conn: protocol.serve_connection(stream, service),
+                    });
+
+                    // Pass on a shutdown which arrived while the service was being made.
+                    if *this.shutdown {
+                        if let ConnectingProj::Serving { conn } = this.state.as_mut().project() {
+                            conn.graceful_shutdown();
+                        }
+                    }
+                }
+                ConnectingProj::Serving { conn } => {
+                    return conn.poll(cx).map_err(ConnectionError::Connection);
+                }
+                ConnectingProj::Failed => panic!("connection polled after completion"),
+            }
+        }
+    }
+}
+
+impl<F, IO, P, C, R> Connection for Connecting<F, IO, P, C, R>
+where
+    C: Connection,
+{
+    fn graceful_shutdown(self: Pin<&mut Self>) {
+        let this = self.project();
+        *this.shutdown = true;
+        if let ConnectingProj::Serving { conn } = this.state.project() {
+            conn.graceful_shutdown();
+        }
+    }
+}
+
+/// The connection future which a server hands to its executor.
+pub type ServerConnection<P, S, A, R> = Connecting<
+    <S as MakeServiceRef<<A as Accept>::Connection, R>>::Future,
+    <A as Accept>::Connection,
+    P,
+    <P as Protocol<
+        <S as MakeServiceRef<<A as Accept>::Connection, R>>::Service,
+        <A as Accept>::Connection,
+        R,
+    >>::Connection,
+    R,
+>;
+
 /// An executor suitable for spawning connection futures
 /// and driving them to completion.
 pub trait ServerExecutor<P, S, A, R>:
     Executor<
         ConnectionDriver<
-            Instrumented<P::Connection>,
-            <P as Protocol<S::Service, A::Connection, R>>::Error,
+            Instrumented<ServerConnection<P, S, A, R>>,
+            ConnectionError<<P as Protocol<S::Service, A::Connection, R>>::Error>,
         >,
     > + Sealed<(P, S, A, R)>
 where
@@ -38,8 +177,8 @@ where
     A: Accept,
     E: Executor<
         ConnectionDriver<
-            Instrumented<P::Connection>,
-            <P as Protocol<S::Service, A::Connection, R>>::Error,
+            Instrumented<ServerConnection<P, S, A, R>>,
+            ConnectionError<<P as Protocol<S::Service, A::Connection, R>>::Error>,
         >,
     >,
 {
@@ -93,8 +232,8 @@ where
 pub trait GracefulServerExecutor<P, S, A, R>:
     Executor<
         GracefulConnectionDriver<
-            Instrumented<P::Connection>,
-            <P as Protocol<S::Service, A::Connection, R>>::Error,
+            Instrumented<ServerConnection<P, S, A, R>>,
+            ConnectionError<<P as Protocol<S::Service, A::Connection, R>>::Error>,
         >,
     > + ServerExecutor<P, S, A, R>
     + Sealed<(P, S, A, R, ())>
@@ -113,8 +252,8 @@ where
     E: ServerExecutor<P, S, A, R>
         + Executor<
             GracefulConnectionDriver<
-                Instrumented<P::Connection>,
-                <P as Protocol<S::Service, A::Connection, R>>::Error,
+                Instrumented<ServerConnection<P, S, A, R>>,
+                ConnectionError<<P as Protocol<S::Service, A::Connection, R>>::Error>,
             >,
         > + Sealed<(P, S, A, R, ())>,
 {
@@ -127,8 +266,8 @@ where
     A: Accept,
     E: Executor<
         GracefulConnectionDriver<
-            Instrumented<P::Connection>,
-            <P as Protocol<S::Service, A::Connection, R>>::Error,
+            Instrumented<ServerConnection<P, S, A, R>>,
+            ConnectionError<<P as Protocol<S::Service, A::Connection, R>>::Error>,
         >,
     >,
 {

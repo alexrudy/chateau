@@ -31,8 +31,17 @@
 //! The simplest "Make Service" just clones a service for each request. See
 //! [`SharedService`][crate::services::SharedService].
 //!
-//! More complicated "Make Services" might limit service / request processing concurrency
-//! or provide timeouts. Check out [tower] for more meta-services.
+//! More complicated "Make Services" might limit the rate at which connections are
+//! accepted, or provide timeouts. Check out [tower] for more meta-services.
+//!
+//! The server waits for the make service to be ready before accepting each connection,
+//! so that connections it can't serve yet stay in the listener's backlog. The future
+//! which makes the service runs on the connection's own task: a slow or failing one
+//! only affects that connection.
+//!
+//! Note that a concurrency limit on the make service only limits how many services are
+//! being made at once, not how many connections are open. To limit open connections,
+//! hold a permit in the service which is returned.
 //!
 //! ## The Executor
 //!
@@ -41,6 +50,7 @@
 
 use std::marker::PhantomData;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use std::{fmt, io};
@@ -53,8 +63,9 @@ use crate::BoxError;
 use crate::{notify, services::MakeServiceRef};
 
 pub use self::builder::{NeedsAcceptor, NeedsExecutor, NeedsProtocol, NeedsService};
-pub use self::conn::drivers::{ConnectionDriver, ServerExecutor};
+pub use self::conn::drivers::{Connecting, ConnectionDriver, ConnectionError};
 pub use self::conn::drivers::{GracefulConnectionDriver, GracefulServerExecutor};
+pub use self::conn::drivers::{ServerConnection, ServerExecutor};
 
 /// Trait for accepting new connections from raw streams.
 pub use self::conn::Accept;
@@ -170,8 +181,14 @@ where
 
     fn into_future(self) -> Self::IntoFuture {
         Serving {
-            server: self,
-            state: State::Preparing,
+            server: Server {
+                acceptor: self.acceptor,
+                protocol: Arc::new(self.protocol),
+                make_service: self.make_service,
+                executor: self.executor,
+                request: PhantomData,
+            },
+            ready: false,
             span: tracing::debug_span!("accept"),
             closed: false,
         }
@@ -187,26 +204,14 @@ where
     S: MakeServiceRef<A::Connection, R>,
     A: Accept,
 {
-    server: Server<A, P, S, R, E>,
+    server: Server<A, Arc<P>, S, R, E>,
 
     span: tracing::Span,
 
-    #[pin]
-    state: State<A::Connection, S::Future>,
+    /// Whether the make service is ready for the next connection.
+    ready: bool,
 
     closed: bool,
-}
-
-#[derive(Debug)]
-#[pin_project::pin_project(project = StateProj, project_replace = StateProjOwn)]
-enum State<S, F> {
-    Preparing,
-    Accepting,
-    Making {
-        #[pin]
-        future: F,
-        stream: S,
-    },
 }
 
 impl<A, P, S, R, E> Serving<A, P, S, R, E>
@@ -220,57 +225,32 @@ where
     /// The returned connection should be spawned on the runtime.
     #[allow(clippy::type_complexity)]
     fn poll_once(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<Instrumented<P::Connection>>, ServerError>> {
-        let mut me = self.as_mut().project();
+    ) -> Poll<Result<Instrumented<ServerConnection<P, S, A, R>>, ServerError>> {
+        let me = self.project();
 
-        match me.state.as_mut().project() {
-            StateProj::Preparing | StateProj::Accepting if *me.closed => {
-                return Poll::Pending;
-            }
-            StateProj::Preparing => {
-                ready!(
-                    me.span
-                        .in_scope(|| me.server.make_service.poll_ready_ref(cx))
-                )
-                .map_err(ServerError::ready)?;
-                me.state.set(State::Accepting);
-            }
-            StateProj::Accepting => match ready!(
-                me.span
-                    .in_scope(|| Pin::new(&mut me.server.acceptor).poll_accept(cx))
-            ) {
-                Ok(stream) => {
-                    let future = me.server.make_service.make_service_ref(&stream);
-                    me.state.set(State::Making { future, stream });
-                }
-                Err(e) => {
-                    return Poll::Ready(Err(ServerError::accept(e)));
-                }
-            },
-            StateProj::Making { future, .. } => {
-                let service =
-                    ready!(me.span.in_scope(|| future.poll(cx))).map_err(ServerError::make)?;
-                if let StateProjOwn::Making { stream, .. } =
-                    me.state.project_replace(State::Preparing)
-                {
-                    let span = tracing::debug_span!(parent: None, "connection");
-                    span.follows_from(me.span.id());
+        if *me.closed {
+            return Poll::Pending;
+        }
 
-                    let conn = me
-                        .server
-                        .protocol
-                        .serve_connection(stream, service)
-                        .instrument(span);
+        let _guard = me.span.enter();
 
-                    return Poll::Ready(Ok(Some(conn)));
-                } else {
-                    unreachable!("state must still be accepting");
-                }
-            }
-        };
-        Poll::Ready(Ok(None))
+        if !*me.ready {
+            ready!(me.server.make_service.poll_ready_ref(cx)).map_err(ServerError::ready)?;
+            *me.ready = true;
+        }
+
+        let stream = ready!(Pin::new(&mut me.server.acceptor).poll_accept(cx))
+            .map_err(ServerError::accept)?;
+        let future = me.server.make_service.make_service_ref(&stream);
+        *me.ready = false;
+
+        let span = tracing::debug_span!(parent: None, "connection");
+        span.follows_from(me.span.id());
+
+        let conn = Connecting::new(future, stream, Arc::clone(&me.server.protocol));
+        Poll::Ready(Ok(conn.instrument(span)))
     }
 }
 
@@ -286,14 +266,13 @@ where
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         loop {
             match self.as_mut().poll_once(cx) {
-                Poll::Ready(Ok(Some(conn))) => {
+                Poll::Ready(Ok(conn)) => {
                     self.as_mut()
                         .project()
                         .server
                         .executor
                         .execute(ConnectionDriver::new(conn));
                 }
-                Poll::Ready(Ok(None)) => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
@@ -433,7 +412,7 @@ where
         let mut this = self.project();
 
         // This loop means that we will greedily accept available connections
-        // from `poll_once` until it returns `Poll::Pending` or Ok(None).
+        // from `poll_once` until it returns `Poll::Pending`.
         loop {
             // Check the shutdown signal before accepting a connection. The signal
             // must not be polled again once it has resolved.
@@ -451,8 +430,7 @@ where
 
             // Close our copy of the connection sender once no more connections
             // can be spawned.
-            let server = this.server.as_ref().get_ref();
-            if server.closed && !matches!(server.state, State::Making { .. }) {
+            if this.server.closed {
                 this.connection.send();
             }
 
@@ -479,31 +457,27 @@ where
                 debug!("shutdown timer expired");
                 this.timeout.set(GracefulTimeout::Expired);
                 this.canceller.cancel();
-                // abandon any connection still waiting for its service
-                this.server.as_mut().project().state.set(State::Preparing);
                 continue;
             }
 
             match this.server.as_mut().poll_once(cx) {
-                Poll::Ready(Ok(Some(conn))) => {
+                Poll::Ready(Ok(conn)) => {
                     let shutdown_rx = this.channel.clone();
                     let cancellation = this.cancellation.clone();
                     let finished_tx = this.connection.clone();
 
                     let span = conn.span().clone();
 
-                    this.server
-                        .server
-                        .executor
-                        .execute(GracefulConnectionDriver::new(
+                    this.server.as_mut().project().server.executor.execute(
+                        GracefulConnectionDriver::new(
                             conn,
                             shutdown_rx,
                             cancellation,
                             finished_tx,
                             span,
-                        ));
+                        ),
+                    );
                 }
-                Poll::Ready(Ok(None)) => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
@@ -514,7 +488,8 @@ where
 /// An error that can occur when serving connections.
 ///
 /// This error is only returned at the end of the server. Individual connection's
-/// errors are discarded and not returned. To handle an individual connection's
+/// errors, including a failure to make its service, are logged and not returned.
+/// See [`ConnectionError`]. To handle an individual connection's
 /// error, apply a middleware which can process that error in the Service.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -527,7 +502,7 @@ pub enum ServerError {
     #[error(transparent)]
     Io(#[from] io::Error),
 
-    /// Errors from the MakeService part of the server.
+    /// The make service failed while the server waited for it to be ready.
     #[error("make service: {0}")]
     MakeService(#[source] BoxError),
 
@@ -548,15 +523,6 @@ impl ServerError {
 }
 
 impl ServerError {
-    fn make<E>(error: E) -> Self
-    where
-        E: Into<BoxError>,
-    {
-        let boxed = error.into();
-        debug!("make service error: {}", boxed);
-        Self::MakeService(boxed)
-    }
-
     fn ready<E>(error: E) -> Self
     where
         E: Into<BoxError>,
