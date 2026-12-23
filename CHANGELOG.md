@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3](https://github.com/alexrudy/chateau/compare/v0.5.2...v0.5.3) - 2026-12-23
+
+### Other
+
+- Merge pull request #133 from alexrudy/dependabot/cargo/tokio-1.54.2
+- Fixup permits in framed codec
+- *(deps)* Bump tokio from 1.54.1 to 1.54.2
+- *(deps)* Bump tracing-subscriber
+- Improve Pooled type to remove unwrap/expect noise
+- Tweak connector take request unpinned path to consume
+- Improve the framed state machine
+- Refactor the connector state machine
+
 ## [0.5.2](https://github.com/alexrudy/chateau/compare/v0.5.1...v0.5.2) - 2026-12-11
 
 ### Added
