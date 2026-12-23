@@ -484,15 +484,16 @@ where
         let _span = tracing::trace_span!("driver.poll").entered();
 
         let pc = self.as_mut().project();
-        let codec = {
-            if pc.codec.is_none() {
-                *pc.codec = Some(pc.inner.codec.lock_arc());
-            }
-            pc.codec.as_mut().unwrap()
-        };
+        let codec = pc
+            .codec
+            .get_or_insert_with(|| pc.inner.codec.lock_arc())
+            .as_mut();
 
         let out = ready!(pc.inner.poll_drive_connection(cx, codec));
+
+        // Drop the lock after we've gotten a result.
         pc.codec.take();
+
         Poll::Ready(out)
     }
 }
@@ -507,6 +508,14 @@ impl<M> Inflight<M> {
     fn is_pending(&self) -> bool {
         matches!(self, Self::Pending(_))
     }
+}
+
+/// Take the message out of a request slot which is known to be full.
+///
+/// `try_send` and `poll_send` only reach the point of sending after checking
+/// (and asserting) that the caller still holds a message.
+fn take_message<M>(item: &mut Option<M>) -> M {
+    item.take().expect("message already sent")
 }
 
 struct PermitTx<'a, M> {
@@ -524,22 +533,24 @@ impl<M> PermitTx<'_, M> {
     }
 }
 
+/// A claim on the message waiting in the [`SendQueue`] slot.
+///
+/// The message stays in the slot, and the slot stays marked as occupied, until
+/// [`PermitRx::take`] is called. Dropping the permit without taking leaves the
+/// message in place for the next reader, so no `Drop` implementation is needed.
 struct PermitRx<'a, M> {
     pending: MutexGuard<'a, Option<(M, Waker)>>,
-    item: Option<(M, Waker)>,
+    occupied: &'a AtomicBool,
 }
 
-impl<'a, M> PermitRx<'a, M> {
+impl<M> PermitRx<'_, M> {
     fn take(mut self) -> (M, Waker) {
-        self.item.take().expect("Message taken before drop")
-    }
-}
-
-impl<'a, M> Drop for PermitRx<'a, M> {
-    fn drop(&mut self) {
-        if let Some((message, waker)) = self.item.take() {
-            *self.pending = Some((message, waker));
-        }
+        let item = self
+            .pending
+            .take()
+            .expect("pending item and occupied not synchronized");
+        self.occupied.store(false, Ordering::Release);
+        item
     }
 }
 
@@ -563,6 +574,13 @@ impl<M> SendQueue<M> {
         }
     }
 
+    /// Register the waker to be woken when the slot is free.
+    fn wait(&self, cx: &Context<'_>) {
+        // The receiver is owned by this queue, so the channel cannot be closed and
+        // this send cannot fail.
+        let _ = self.tx.send(cx.waker().clone());
+    }
+
     fn try_recv(&self) -> Option<Waker> {
         self.rx.try_lock().and_then(|mut rx| rx.try_recv().ok())
     }
@@ -579,9 +597,7 @@ impl<M> SendQueue<M> {
             return Poll::Ready(PermitTx { channel: self });
         }
 
-        self.tx
-            .send(cx.waker().clone())
-            .expect("unbounded queue send failed");
+        self.wait(cx);
         Poll::Pending
     }
 
@@ -590,9 +606,7 @@ impl<M> SendQueue<M> {
             return Poll::Ready(());
         }
 
-        self.tx
-            .send(cx.waker().clone())
-            .expect("unbounded queue send failed");
+        self.wait(cx);
         Poll::Pending
     }
 
@@ -600,14 +614,14 @@ impl<M> SendQueue<M> {
         if !self.occupied.load(Ordering::Relaxed) {
             self.notify.register(cx.waker());
             Poll::Pending
-        } else if let Some(mut inner) = self.pending.try_lock() {
-            let (message, waker) = inner
-                .take()
-                .expect("pending item and ready not synchronized");
-            self.occupied.store(false, Ordering::Release);
+        } else if let Some(pending) = self.pending.try_lock() {
+            debug_assert!(
+                pending.is_some(),
+                "pending item and occupied not synchronized"
+            );
             Poll::Ready(PermitRx {
-                item: Some((message, waker)),
-                pending: inner,
+                pending,
+                occupied: &self.occupied,
             })
         } else {
             unreachable!("pending item and ready not synchronized");
@@ -721,7 +735,7 @@ where
                 return Ok(false);
             }
 
-            let message = item.take().expect("message stolen");
+            let message = take_message(item);
             let tag = message.tag();
             trace!(?tag, "start message send");
             codec.start_send_unpin(message)?;
@@ -737,7 +751,7 @@ where
             Ok(true)
         } else {
             if let Some(permit) = self.send_queue.try_reserve() {
-                let message = item.take().expect("message stolen");
+                let message = take_message(item);
                 let waker = noop_waker();
                 permit.send(message, waker);
                 self.notify.wake();
@@ -768,7 +782,7 @@ where
                 }
             }
 
-            let message = item.take().expect("message stolen");
+            let message = take_message(item);
             let tag = message.tag();
             trace!(?tag, "start message send");
             codec.start_send_unpin(message)?;
@@ -789,10 +803,7 @@ where
                 Poll::Ready(permit) => permit,
                 Poll::Pending => return Poll::Ready(Ok(false)),
             };
-            permit.send(
-                item.take().expect("message stolen in poll_send"),
-                cx.waker().clone(),
-            );
+            permit.send(take_message(item), cx.waker().clone());
 
             self.notify.wake();
             Poll::Ready(Ok(false))
@@ -897,7 +908,7 @@ where
     fn poll_drive_connection(
         &self,
         cx: &mut Context<'_>,
-        codec: &mut Pin<Box<C>>,
+        mut codec: Pin<&mut C>,
     ) -> Poll<Result<(), C::Error>> {
         trace!("polling connection driver");
         loop {

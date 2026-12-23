@@ -80,26 +80,34 @@ pub enum Error<Transport, Protocol> {
     Unavailable,
 }
 
-#[pin_project(project = ConnectorStateProjected)]
+/// The phases of establishing a connection.
+///
+/// The transport and the protocol become ready independently: the transport
+/// starts connecting as soon as it is ready, while the protocol may still be
+/// waiting in `poll_ready`. The protocol only has to be ready by the time
+/// the connected stream is handed to it. `Protocol::poll_ready` does not depend
+/// on a connected stream, so it is polled in every phase before the handshake.
+#[pin_project(project = PhaseProjected, project_replace = PhaseOwned)]
 #[allow(clippy::large_enum_variant)]
-enum ConnectorState<T, P, R>
+enum Phase<T, P, R>
 where
     T: Transport<R>,
     P: Protocol<<T as Transport<R>>::IO, R>,
 {
-    PollReadyTransport {
-        transport: Option<T>,
-        protocol: Option<P>,
-    },
+    /// Waiting for the transport to be ready to connect.
+    PollReady,
+
+    /// Connecting the transport.
     Connect {
         #[pin]
         future: T::Future,
-        protocol: Option<P>,
     },
-    PollReadyHandshake {
-        protocol: Option<P>,
-        stream: Option<T::IO>,
-    },
+
+    /// The transport connected before the protocol was ready; holding the
+    /// stream until the protocol can accept it.
+    Staged { stream: T::IO },
+
+    /// Handshaking the protocol over the connected stream.
     Handshake {
         #[pin]
         future: <P as Protocol<T::IO, R>>::Future,
@@ -107,21 +115,17 @@ where
     },
 }
 
-impl<T, P, R> fmt::Debug for ConnectorState<T, P, R>
+impl<T, P, R> fmt::Debug for Phase<T, P, R>
 where
     T: Transport<R>,
     P: Protocol<T::IO, R>,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ConnectorState::PollReadyTransport { .. } => {
-                f.debug_tuple("PollReadyTransport").finish()
-            }
-            ConnectorState::Connect { .. } => f.debug_tuple("Connect").finish(),
-            ConnectorState::PollReadyHandshake { .. } => {
-                f.debug_tuple("PollReadyHandshake").finish()
-            }
-            ConnectorState::Handshake { .. } => f.debug_tuple("Handshake").finish(),
+            Phase::PollReady => f.debug_tuple("PollReady").finish(),
+            Phase::Connect { .. } => f.debug_tuple("Connect").finish(),
+            Phase::Staged { .. } => f.debug_tuple("Staged").finish(),
+            Phase::Handshake { .. } => f.debug_tuple("Handshake").finish(),
         }
     }
 }
@@ -135,7 +139,10 @@ where
     P: Protocol<<T as Transport<R>>::IO, R>,
 {
     #[pin]
-    state: ConnectorState<T, P, R>,
+    phase: Phase<T, P, R>,
+    transport: T,
+    protocol: P,
+    protocol_ready: bool,
     request: Option<R>,
     multiplex: bool,
 }
@@ -147,7 +154,8 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connector")
-            .field("state", &self.state)
+            .field("state", &self.phase)
+            .field("protocol_ready", &self.protocol_ready)
             .finish_non_exhaustive()
     }
 }
@@ -161,10 +169,10 @@ where
     pub fn new(transport: T, protocol: P, request: R) -> Self {
         Self {
             multiplex: protocol.multiplex(),
-            state: ConnectorState::PollReadyTransport {
-                transport: Some(transport),
-                protocol: Some(protocol),
-            },
+            phase: Phase::PollReady,
+            transport,
+            protocol,
+            protocol_ready: false,
             request: Some(request),
         }
     }
@@ -184,18 +192,17 @@ where
             .expect("Request unavailalbe after polling")
     }
 
-    /// Unwrap the connector returning just the inner request.
+    /// Consume a connector which has not yet been polled, returning just
+    /// the request it was created with.
     #[track_caller]
-    pub(crate) fn take_request_unpinned(&mut self) -> R {
-        self.request
-            .take()
-            .expect("Request unavailalbe after polling")
+    pub(crate) fn into_request(self) -> R {
+        self.request.expect("Request unavailable after polling")
     }
 
     /// True if this attempt can be driven to completion: either it still
     /// holds the request, or it has already passed the point of needing it.
     pub(crate) fn can_complete(&self) -> bool {
-        self.request.is_some() || !matches!(self.state, ConnectorState::PollReadyTransport { .. })
+        self.request.is_some() || !matches!(self.phase, Phase::PollReady)
     }
 
     /// Take the request, if it hasn't already been taken.
@@ -226,98 +233,89 @@ where
     where
         F: FnOnce(bool),
     {
-        let mut connector_projected = self.as_mut().project();
+        let mut this = self.as_mut().project();
         let mut notifier = Some(notify);
 
         loop {
-            match connector_projected.state.as_mut().project() {
-                ConnectorStateProjected::PollReadyTransport {
-                    transport,
-                    protocol,
-                } => {
-                    let _entered = meta.transport().enter();
+            // The protocol is polled on every pass until it reports ready, even
+            // while the transport is still connecting, so that its waker is
+            // registered and a failure surfaces promptly.
+            if !matches!(this.phase.as_ref().get_ref(), Phase::Handshake { .. })
+                && !*this.protocol_ready
+            {
+                let _entered = meta.protocol().enter();
+                match <P as Protocol<T::IO, R>>::poll_ready(this.protocol, cx) {
+                    Poll::Ready(Ok(())) => *this.protocol_ready = true,
+                    Poll::Ready(Err(error)) => {
+                        return Poll::Ready(Err(Error::Handshaking(error)));
+                    }
+                    Poll::Pending => {}
+                }
+            }
+
+            match this.phase.as_mut().project() {
+                PhaseProjected::PollReady => {
                     {
-                        let transport = transport.as_mut().unwrap();
-                        if let Err(error) = ready!(transport.poll_ready(cx)) {
+                        let _entered = meta.transport().enter();
+                        if let Err(error) = ready!(this.transport.poll_ready(cx)) {
                             return Poll::Ready(Err(Error::Connecting(error)));
                         }
                     }
 
-                    let mut transport = transport
-                        .take()
-                        .expect("connector polled in invalid state (misisng transport)");
-                    let request = connector_projected
-                        .request
-                        .as_ref()
-                        .expect("connector polled in invalid state (missing request)");
-                    let future = transport.connect(request);
-                    let protocol = protocol.take();
+                    let Some(request) = this.request.as_ref() else {
+                        // The request was taken before we could connect.
+                        return Poll::Ready(Err(Error::Unavailable));
+                    };
+
+                    let _entered = meta.transport().enter();
+                    let future = this.transport.connect(request);
 
                     tracing::trace!("transport ready");
-                    connector_projected
-                        .state
-                        .set(ConnectorState::Connect { future, protocol });
+                    this.phase.set(Phase::Connect { future });
                 }
 
-                ConnectorStateProjected::Connect { future, protocol } => {
+                PhaseProjected::Connect { future } => {
                     let _entered = meta.transport().enter();
                     let stream = match ready!(future.poll(cx)) {
                         Ok(stream) => stream,
                         Err(error) => return Poll::Ready(Err(Error::Connecting(error))),
                     };
-                    let protocol = protocol.take();
 
                     tracing::trace!("transport connected");
-                    connector_projected
-                        .state
-                        .set(ConnectorState::PollReadyHandshake {
-                            protocol,
-                            stream: Some(stream),
-                        });
+
+                    if *this.protocol_ready {
+                        let (multiplex, next) = Self::begin_handshake(this.protocol, stream);
+                        if let Some(notifier) = notifier.take() {
+                            notifier(multiplex);
+                        }
+                        this.phase.set(next);
+                    } else {
+                        tracing::trace!("waiting for protocol before handshake");
+                        this.phase.set(Phase::Staged { stream });
+                    }
                 }
 
-                ConnectorStateProjected::PollReadyHandshake { protocol, stream } => {
-                    let _entered = meta.protocol().enter();
-
-                    {
-                        let protocol = protocol.as_mut().unwrap();
-                        if let Err(error) =
-                            ready!(<P as Protocol<T::IO, R>>::poll_ready(protocol, cx))
-                        {
-                            return Poll::Ready(Err(Error::Handshaking(error)));
-                        }
+                PhaseProjected::Staged { .. } => {
+                    if !*this.protocol_ready {
+                        return Poll::Pending;
                     }
 
-                    let stream = stream
-                        .take()
-                        .expect("future polled in invalid state: stream is None");
+                    // Take the stream out of the state, leaving a placeholder
+                    // which is immediately overwritten below.
+                    let PhaseOwned::Staged { stream } =
+                        this.phase.as_mut().project_replace(Phase::PollReady)
+                    else {
+                        unreachable!("matched `Staged` above");
+                    };
 
-                    let info = stream.info();
-
-                    let protocol = protocol
-                        .as_mut()
-                        .expect("future polled in invalid state: protocol is None");
-
-                    // Ask the protocol whether it will multiplex on this specific
-                    // connection now that the transport has produced a connected
-                    // stream (and, e.g., completed any TLS/ALPN negotiation). This
-                    // can differ from the eager, pre-connect answer cached in
-                    // `self.multiplex`.
-                    let multiplex = protocol.multiplex_ready(&stream);
-                    let future = protocol.connect(stream);
-
+                    let (multiplex, next) = Self::begin_handshake(this.protocol, stream);
                     if let Some(notifier) = notifier.take() {
                         notifier(multiplex);
                     }
-
-                    tracing::trace!(multiplex, "handshake ready");
-
-                    connector_projected
-                        .state
-                        .set(ConnectorState::Handshake { future, info });
+                    this.phase.set(next);
                 }
 
-                ConnectorStateProjected::Handshake { future, .. } => {
+                PhaseProjected::Handshake { future, .. } => {
                     let _entered = meta.protocol().enter();
 
                     return future.poll(cx).map(|result| match result {
@@ -330,6 +328,26 @@ where
                 }
             }
         }
+    }
+
+    /// Hand a connected stream to a ready protocol, starting the handshake.
+    ///
+    /// Returns whether the protocol will multiplex on this connection, and the
+    /// next phase.
+    fn begin_handshake(protocol: &mut P, stream: T::IO) -> (bool, Phase<T, P, R>) {
+        let info = stream.info();
+
+        // Ask the protocol whether it will multiplex on this specific
+        // connection now that the transport has produced a connected
+        // stream (and, e.g., completed any TLS/ALPN negotiation). This
+        // can differ from the eager, pre-connect answer cached in
+        // `self.multiplex`.
+        let multiplex = protocol.multiplex_ready(&stream);
+        let future = protocol.connect(stream);
+
+        tracing::trace!(multiplex, "handshake ready");
+
+        (multiplex, Phase::Handshake { future, info })
     }
 }
 
@@ -865,6 +883,54 @@ mod tests {
                 !notified.get(),
                 "notifier should not fire when the protocol never becomes ready"
             );
+        }
+
+        #[test]
+        fn test_poll_connector_transport_connects_while_protocol_pending() {
+            // The transport should connect while the protocol is still waiting
+            // in `poll_ready`; the stream is held until the protocol is ready,
+            // and only then is the notifier fired and the handshake started.
+            use std::cell::Cell;
+
+            let transport = MockTransport::reusable();
+            // `poll_connector` re-polls the protocol on each phase transition
+            // within a single call, so use enough pending polls to span them.
+            let protocol = MockProtocol::new(true).with_ready_pending(4);
+            let request = MockRequest;
+
+            let mut connector = Box::pin(Connector::new(transport, protocol, request));
+            let mut meta = ConnectorMeta::new();
+            let notified = Cell::new(None);
+
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+
+            let result = connector.as_mut().poll_connector(
+                |val| notified.set(Some(val)),
+                &mut meta,
+                &mut cx,
+            );
+            assert!(result.is_pending(), "protocol is not ready yet");
+            assert!(
+                format!("{connector:?}").contains("Staged"),
+                "transport should already be connected, got {connector:?}"
+            );
+            assert_eq!(notified.get(), None, "handshake must not have started");
+
+            let result = connector.as_mut().poll_connector(
+                |val| notified.set(Some(val)),
+                &mut meta,
+                &mut cx,
+            );
+            assert!(result.is_pending(), "protocol still not ready");
+
+            let result = connector.as_mut().poll_connector(
+                |val| notified.set(Some(val)),
+                &mut meta,
+                &mut cx,
+            );
+            assert!(matches!(result, Poll::Ready(Ok(_))));
+            assert_eq!(notified.get(), Some(true));
         }
 
         #[test]

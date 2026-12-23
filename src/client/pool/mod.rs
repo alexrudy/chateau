@@ -264,8 +264,10 @@ where
     C: PoolableConnection<R>,
     R: Send + 'static,
 {
-    fn take(mut self) -> Option<C> {
-        self.connection.take()
+    fn take(mut self) -> C {
+        self.connection
+            .take()
+            .expect("connection only taken on Drop")
     }
 }
 
@@ -315,22 +317,14 @@ where
     type Future = C::Future;
 
     fn send_request(&mut self, request: R) -> Self::Future {
-        self.connection
-            .as_mut()
-            .expect("connection only taken on Drop")
-            .send_request(request)
+        (**self).send_request(request)
     }
 
     fn poll_ready(
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        <C as Connection<R>>::poll_ready(
-            self.connection
-                .as_mut()
-                .expect("connection only taken on Drop"),
-            cx,
-        )
+        <C as Connection<R>>::poll_ready(&mut **self, cx)
     }
 }
 
@@ -340,18 +334,19 @@ where
     R: Send + 'static,
 {
     fn reuse(&mut self) -> Option<Self> {
-        self.connection.as_mut().unwrap().reuse().map(|c| Pooled {
+        let manager = self.manager.clone();
+        (**self).reuse().map(|c| Pooled {
             connection: Some(c),
-            manager: self.manager.clone(),
+            manager,
         })
     }
 
     fn is_open(&self) -> bool {
-        self.connection.as_ref().unwrap().is_open()
+        (**self).is_open()
     }
 
     fn can_share(&self) -> bool {
-        self.connection.as_ref().unwrap().can_share()
+        (**self).can_share()
     }
 }
 

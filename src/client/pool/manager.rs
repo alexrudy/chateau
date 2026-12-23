@@ -168,7 +168,7 @@ where
     /// Checks out a connection from the connection manager.
     fn checkout<T, P>(
         manager: &mut ArcMutexGuard<Self>,
-        mut connector: Connector<T, P, R>,
+        connector: Connector<T, P, R>,
     ) -> Checkout<T, P, R>
     where
         T: Transport<R> + Send,
@@ -178,7 +178,7 @@ where
         let multiplex = connector.multiplex();
         if let Some(connection) = manager.pop() {
             trace!("connection found in pool");
-            let request = connector.take_request_unpinned();
+            let request = connector.into_request();
             return Checkout::new_connected(manager.downgrade(), rx, connection, request);
         }
 
@@ -315,7 +315,7 @@ where
                 };
 
                 trace!("waiter closed, continuing");
-                connection = pooled.take().unwrap();
+                connection = pooled.take();
             }
         }
 

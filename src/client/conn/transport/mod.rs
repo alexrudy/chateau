@@ -128,7 +128,7 @@ mod oneshot {
     where
         T: Transport<R>,
     {
-        Pending { transport: T, request: Option<R> },
+        Pending { transport: T },
         Ready(#[pin] T::Future),
     }
 
@@ -152,6 +152,7 @@ mod oneshot {
     {
         #[pin]
         state: OneshotState<T, R>,
+        request: R,
     }
 
     impl<T, R> Oneshot<T, R>
@@ -160,10 +161,8 @@ mod oneshot {
     {
         pub fn new(transport: T, request: R) -> Self {
             Self {
-                state: OneshotState::Pending {
-                    transport,
-                    request: Some(request),
-                },
+                state: OneshotState::Pending { transport },
+                request,
             }
         }
     }
@@ -181,9 +180,9 @@ mod oneshot {
             let mut this = self.project();
             loop {
                 match this.state.as_mut().project() {
-                    OneshotStateProj::Pending { transport, request } => {
+                    OneshotStateProj::Pending { transport } => {
                         ready!(transport.poll_ready(cx))?;
-                        let fut = transport.connect(request.as_ref().unwrap());
+                        let fut = transport.connect(this.request);
                         this.state.set(OneshotState::Ready(fut));
                     }
                     OneshotStateProj::Ready(fut) => {
