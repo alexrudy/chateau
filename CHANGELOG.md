@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3](https://github.com/alexrudy/chateau/compare/v0.5.2...v0.5.3) - 2026-12-23
+
+### Other
+
+- Merge pull request #128 from alexrudy/dependabot/cargo/rustls-0.23.49
+- Upgrade rustls builders
+- *(deps)* Bump tracing from 0.1.44 to 0.1.45
+- Merge pull request #132 from alexrudy/dependabot/cargo/socket2-0.6.7
+- Merge pull request #133 from alexrudy/dependabot/cargo/tokio-1.54.2
+- Fixup permits in framed codec
+- *(deps)* Bump tokio from 1.54.1 to 1.54.2
+- *(deps)* Bump socket2 from 0.6.5 to 0.6.7
+- *(deps)* Bump tracing-subscriber
+- Improve Pooled type to remove unwrap/expect noise
+- Tweak connector take request unpinned path to consume
+- Improve the framed state machine
+- Refactor the connector state machine
+- *(deps)* Bump rustls from 0.23.48 to 0.23.49
+
 ## [0.5.2](https://github.com/alexrudy/chateau/compare/v0.5.1...v0.5.2) - 2026-12-11
 
 ### Added
