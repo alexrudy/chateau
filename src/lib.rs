@@ -196,7 +196,11 @@ pub(crate) mod fixtures {
             _ => panic!("unknown key type"),
         };
 
-        let mut cfg = ServerConfig::builder()
+        let provider = crate::crypto::crypto_provider()
+            .expect("No TLS backend enabled, please enable one of `tls-ring` or `tls-aws-lc`");
+        let mut cfg = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("failed to configure safe default protocol versions")
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
@@ -223,7 +227,11 @@ pub(crate) mod fixtures {
 
     #[cfg(feature = "tls")]
     pub(crate) fn tls_client_config() -> rustls::ClientConfig {
-        let mut config = rustls::ClientConfig::builder()
+        let provider = crate::crypto::crypto_provider()
+            .expect("No TLS backend enabled, please enable one of `tls-ring` or `tls-aws-lc`");
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("failed to configure safe default protocol versions")
             .with_root_certificates(tls_root_store())
             .with_no_client_auth();
         config.alpn_protocols.push(b"h2".to_vec());
