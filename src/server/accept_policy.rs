@@ -53,6 +53,11 @@ where
 ///
 /// - Connections which the peer abandoned before they were accepted
 ///   (`ConnectionAborted`, `ConnectionReset`, `Interrupted`) are skipped at once.
+/// - On Linux and Android, network errors which `accept(2)` reports for a connection
+///   that failed before it was accepted (`ENETDOWN`, `EPROTO`, `ENOPROTOOPT`,
+///   `EHOSTDOWN`, `ENONET`, `EHOSTUNREACH`, `EOPNOTSUPP`, `ENETUNREACH`, and `EPERM`
+///   for a firewall refusing the connection) are skipped at once. Each one belongs
+///   to a single client, so the listener is still usable.
 /// - Resource exhaustion (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`) backs off. The delay
 ///   starts at 1ms, doubles after each consecutive failure, and is capped at 1s. A
 ///   successful accept resets it. The server keeps retrying until the resource
@@ -72,6 +77,7 @@ impl AcceptPolicy for DefaultAcceptPolicy {
             io::ErrorKind::ConnectionAborted
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::Interrupted => AcceptAction::Continue,
+            _ if is_pending_network_error(error) => AcceptAction::Continue,
             _ if is_resource_exhaustion(error) => {
                 let delay = MIN_BACKOFF
                     .saturating_mul(2u32.saturating_pow(self.failures))
@@ -86,6 +92,31 @@ impl AcceptPolicy for DefaultAcceptPolicy {
     fn on_success(&mut self) {
         self.failures = 0;
     }
+}
+
+/// Network errors which Linux's `accept(2)` returns for a connection that failed
+/// before it was accepted. Other platforms do not report these from `accept`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_pending_network_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::ENETDOWN
+                | libc::EPROTO
+                | libc::ENOPROTOOPT
+                | libc::EHOSTDOWN
+                | libc::ENONET
+                | libc::EHOSTUNREACH
+                | libc::EOPNOTSUPP
+                | libc::ENETUNREACH
+                | libc::EPERM
+        )
+    )
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn is_pending_network_error(_: &io::Error) -> bool {
+    false
 }
 
 #[cfg(unix)]

@@ -1210,6 +1210,18 @@ async fn default_policy_backs_off_when_out_of_file_descriptors() {
     assert!(connection.is_served());
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn default_policy_keeps_serving_after_a_pending_network_error() {
+    let (h, mut server) = serving();
+    h.dialer
+        .fail_accept_with(io::Error::from_raw_os_error(libc::ENETUNREACH));
+    let connection = h.dialer.connect();
+
+    assert!(server.poll().is_pending());
+    assert!(connection.is_served());
+}
+
 #[tokio::test(start_paused = true)]
 async fn graceful_shutdown_does_not_wait_out_an_accept_backoff() {
     let (h, server) = server_with(|_: &io::Error| AcceptAction::Backoff(LONG_TIME));
@@ -1281,6 +1293,29 @@ mod default_policy {
             assert_eq!(
                 policy.on_error(&io::Error::from(kind)),
                 AcceptAction::Continue
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn pending_network_errors_are_skipped() {
+        let mut policy = DefaultAcceptPolicy::default();
+        for errno in [
+            libc::ENETDOWN,
+            libc::EPROTO,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::ENONET,
+            libc::EHOSTUNREACH,
+            libc::EOPNOTSUPP,
+            libc::ENETUNREACH,
+            libc::EPERM,
+        ] {
+            assert_eq!(
+                policy.on_error(&io::Error::from_raw_os_error(errno)),
+                AcceptAction::Continue,
+                "errno {errno}"
             );
         }
     }
