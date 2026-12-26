@@ -79,6 +79,7 @@
 //!
 //! - `client`: Enables client functionality with connection pooling
 //! - `server`: Enables server functionality
+//! - `bind-addr`: Enables bind address types, for Caddy-like address strings (off by default)
 //! - `codec`: Provides framed protocol support using tokio-util codecs
 //! - `tls`: Enables TLS support using rustls
 //! - `tls-ring`: Use ring as the crypto backend for TLS

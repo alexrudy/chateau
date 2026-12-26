@@ -1,6 +1,8 @@
 //! IP version utilities.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
+#[cfg(feature = "client")]
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Extension trait for `IpAddr` and `SocketAddr` to get the IP version.
 pub trait IpVersionExt {
@@ -20,6 +22,7 @@ pub enum IpVersion {
 
 impl IpVersion {
     /// Create an `IpVersion` from a binding.
+    #[cfg(feature = "client")]
     pub(crate) fn from_binding(
         ip_v4_address: Option<Ipv4Addr>,
         ip_v6_address: Option<Ipv6Addr>,

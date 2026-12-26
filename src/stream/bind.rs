@@ -13,15 +13,17 @@
 //! - duplex/
 //!
 //! If the address accepts options, they are encoded as a URL query string following a ?:
-//! - if/inet0:3000?global&verion=V4
+//! - if/inet0:3000?global&version=V4
 
 use std::net::SocketAddr;
 
-use crate::{info::DuplexAddr, info::ip::IpVersion};
+#[cfg(feature = "duplex")]
+use crate::info::DuplexAddr;
+use crate::info::ip::IpVersion;
 
 use super::unix::UnixAddr;
 
-///
+/// An address on a named network interface.
 #[derive(Debug, Clone)]
 pub struct InterfaceAddr {
     /// The name of the interface.
@@ -31,7 +33,7 @@ pub struct InterfaceAddr {
     pub port: u16,
 
     /// (optional) The IP version.
-    pub version: IpVersion,
+    pub version: Option<IpVersion>,
 
     /// (optional) Whether to require that the address is global
     pub global: bool,
@@ -39,6 +41,7 @@ pub struct InterfaceAddr {
 
 /// A parsed bind address.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum BindAddr {
     /// An IP address.
     Ip(SocketAddr),
@@ -50,5 +53,6 @@ pub enum BindAddr {
     Unix(UnixAddr),
 
     /// A duplex address.
+    #[cfg(feature = "duplex")]
     Duplex(DuplexAddr),
 }

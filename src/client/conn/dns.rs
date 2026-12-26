@@ -6,7 +6,7 @@ use std::future::{Future, Ready, ready};
 use std::net::SocketAddr;
 use std::task::{Context, Poll};
 
-use crate::info::ip::{IpVersion, IpVersionExt as _};
+pub use crate::info::ip::{IpVersion, IpVersionExt};
 
 /// A collection of socket addresses.
 #[derive(Debug, Clone, Default)]
