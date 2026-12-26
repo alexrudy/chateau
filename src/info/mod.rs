@@ -28,6 +28,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+pub mod ip;
 pub mod tls;
 pub use self::tls::HasTlsConnectionInfo;
 pub use self::tls::TlsConnectionInfo;

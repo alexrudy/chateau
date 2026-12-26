@@ -28,6 +28,7 @@
 //! # }
 //! ```
 
+pub mod bind;
 #[cfg(feature = "duplex")]
 pub mod duplex;
 pub mod tcp;
