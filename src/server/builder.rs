@@ -48,6 +48,7 @@ impl<P, S, B, E> Server<NeedsAcceptor, P, S, B, E> {
             make_service: self.make_service,
             protocol: self.protocol,
             executor: self.executor,
+            accept_policy: self.accept_policy,
             request: self.request,
         }
     }
@@ -61,6 +62,7 @@ impl<A, S, B, E> Server<A, NeedsProtocol, S, B, E> {
             make_service: self.make_service,
             protocol,
             executor: self.executor,
+            accept_policy: self.accept_policy,
             request: self.request,
         }
     }
@@ -80,6 +82,7 @@ impl<A, P, B, E> Server<A, P, NeedsService, B, E> {
             make_service,
             protocol: self.protocol,
             executor: self.executor,
+            accept_policy: self.accept_policy,
             request: self.request,
         }
     }
@@ -91,6 +94,7 @@ impl<A, P, B, E> Server<A, P, NeedsService, B, E> {
             make_service: Shared::new(service),
             protocol: self.protocol,
             executor: self.executor,
+            accept_policy: self.accept_policy,
             request: self.request,
         }
     }
@@ -106,6 +110,7 @@ impl<A, P, S, B> Server<A, P, S, B, NeedsExecutor> {
             make_service: self.make_service,
             protocol: self.protocol,
             executor,
+            accept_policy: self.accept_policy,
             request: self.request,
         }
     }
@@ -140,6 +145,7 @@ impl<A, P, S, B, E> Server<A, P, S, B, E> {
             make_service: self.make_service,
             protocol: self.protocol,
             executor: self.executor,
+            accept_policy: self.accept_policy,
             request: Default::default(),
         }
     }
@@ -157,6 +163,7 @@ where
             protocol: self.protocol,
             make_service: self.make_service,
             executor: self.executor,
+            accept_policy: self.accept_policy,
             request: self.request,
         }
     }
@@ -173,6 +180,7 @@ impl<A, P, S, B, E> Server<A, P, S, B, E> {
             make_service: f(self.make_service),
             protocol: self.protocol,
             executor: self.executor,
+            accept_policy: self.accept_policy,
             request: self.request,
         }
     }

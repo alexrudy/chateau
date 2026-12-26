@@ -75,6 +75,7 @@ name = "chateau"
 version = "0.5.3"
 dependencies = [
  "futures",
+ "libc",
  "parking_lot",
  "pem-rfc7468",
  "pin-project",

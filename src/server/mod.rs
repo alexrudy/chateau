@@ -45,6 +45,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use std::{fmt, io};
 
+use tokio::time::Sleep;
 use tracing::Instrument;
 use tracing::debug;
 use tracing::instrument::Instrumented;
@@ -52,6 +53,7 @@ use tracing::instrument::Instrumented;
 use crate::BoxError;
 use crate::{notify, services::MakeServiceRef};
 
+pub use self::accept_policy::{AcceptAction, AcceptPolicy, DefaultAcceptPolicy};
 pub use self::builder::{NeedsAcceptor, NeedsExecutor, NeedsProtocol, NeedsService};
 pub use self::conn::drivers::{ConnectionDriver, ServerExecutor};
 pub use self::conn::drivers::{GracefulConnectionDriver, GracefulServerExecutor};
@@ -63,6 +65,7 @@ pub use self::conn::Connection;
 /// Trait to convert IO streams into [`Connection`]s
 pub use self::conn::Protocol;
 
+mod accept_policy;
 mod builder;
 #[cfg(feature = "codec")]
 pub mod codec;
@@ -95,6 +98,7 @@ pub struct Server<A, P, S, R, E> {
     protocol: P,
     make_service: S,
     executor: E,
+    accept_policy: Box<dyn AcceptPolicy>,
     request: PhantomData<fn(R) -> ()>,
 }
 
@@ -112,6 +116,7 @@ impl Server<(), (), (), (), ()> {
             protocol: Default::default(),
             make_service: Default::default(),
             executor: Default::default(),
+            accept_policy: Box::new(DefaultAcceptPolicy::default()),
             request: Default::default(),
         }
     }
@@ -125,8 +130,25 @@ impl<A, P, S, R, E> Server<A, P, S, R, E> {
             protocol,
             make_service,
             executor,
+            accept_policy: Box::new(DefaultAcceptPolicy::default()),
             request: PhantomData,
         }
+    }
+
+    /// Set the policy for handling errors from the acceptor.
+    ///
+    /// The default policy skips connections the peer abandoned, backs off when the
+    /// process runs out of file descriptors or memory, and fails on anything else.
+    /// See [`DefaultAcceptPolicy`] for details.
+    ///
+    /// Backoff delays use tokio timers, so the server must be polled inside a tokio runtime
+    /// when the policy can return [`AcceptAction::Backoff`].
+    pub fn with_accept_policy<Policy>(mut self, policy: Policy) -> Self
+    where
+        Policy: AcceptPolicy + 'static,
+    {
+        self.accept_policy = Box::new(policy);
+        self
     }
 
     /// Shutdown the server gracefully when the given future resolves.
@@ -202,6 +224,11 @@ where
 enum State<S, F> {
     Preparing,
     Accepting,
+    /// Waiting after an accept error, before accepting again.
+    Backoff {
+        #[pin]
+        sleep: Sleep,
+    },
     Making {
         #[pin]
         future: F,
@@ -226,7 +253,9 @@ where
         let mut me = self.as_mut().project();
 
         match me.state.as_mut().project() {
-            StateProj::Preparing | StateProj::Accepting if *me.closed => {
+            StateProj::Preparing | StateProj::Accepting | StateProj::Backoff { .. }
+                if *me.closed =>
+            {
                 return Poll::Pending;
             }
             StateProj::Preparing => {
@@ -237,16 +266,38 @@ where
                 .map_err(ServerError::ready)?;
                 me.state.set(State::Accepting);
             }
+            StateProj::Backoff { sleep } => {
+                ready!(me.span.in_scope(|| sleep.poll(cx)));
+                me.state.set(State::Accepting);
+            }
             StateProj::Accepting => match ready!(
                 me.span
                     .in_scope(|| Pin::new(&mut me.server.acceptor).poll_accept(cx))
             ) {
                 Ok(stream) => {
+                    me.server.accept_policy.on_success();
                     let future = me.server.make_service.make_service_ref(&stream);
                     me.state.set(State::Making { future, stream });
                 }
                 Err(e) => {
-                    return Poll::Ready(Err(ServerError::accept(e)));
+                    let error: BoxError = e.into();
+                    let action = match error.downcast_ref::<io::Error>() {
+                        Some(io_error) => me.server.accept_policy.on_error(io_error),
+                        None => AcceptAction::Fail,
+                    };
+                    match action {
+                        AcceptAction::Continue => {}
+                        AcceptAction::Backoff(delay) => {
+                            debug!("accept error, backing off for {delay:?}: {error}");
+                            me.state.set(State::Backoff {
+                                sleep: tokio::time::sleep(delay),
+                            });
+                        }
+                        AcceptAction::Fail => {
+                            return Poll::Ready(Err(ServerError::accept(error)));
+                        }
+                    }
+                    return Poll::Ready(Ok(None));
                 }
             },
             StateProj::Making { future, .. } => {
