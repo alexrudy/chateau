@@ -5,6 +5,7 @@
 //! - `if/` for network interfaces
 //! - `unix/` for unix domain sockets
 //! - `duplex/` for in-memory duplex streams
+//! - `systemd/` for sockets passed by systemd socket activation
 //!
 //! The rest of the address depends on the protocol:
 //! - `ip/127.0.0.1:3000` or `ip/[::1]:3000`.
@@ -12,6 +13,10 @@
 //! - `unix//path/to/socket.sock`. Everything after `unix/` is the path, including any `?`.
 //! - `duplex/`, which parses but can't be bound. Use `stream::duplex::pair` instead,
 //!   which also returns the client. Requires the `duplex` feature.
+//! - `systemd/web`, where `web` is the `FileDescriptorName=` of a `.socket` unit, or the
+//!   name of the unit if it isn't set. `systemd/web:1` chooses the second of several
+//!   sockets with that name. TCP and unix stream sockets are supported, and each socket
+//!   can only be bound once. The unit must not use `Accept=yes`.
 //!
 //! `if/` addresses accept options, written as a query string following a `?`:
 //! - `version=V4` or `version=V6` restricts the IP version.
@@ -51,10 +56,12 @@ use super::unix::UnixAddr;
 
 mod interface;
 mod listener;
+mod systemd;
 mod unix;
 
 pub use self::interface::AddressScope;
 pub use self::listener::{BindError, BindListener, BindStream, BindStreamAddr};
+pub use self::systemd::SystemdAddr;
 pub use self::unix::BindUnixListener;
 
 /// An address on a named network interface.
@@ -118,6 +125,9 @@ pub enum BindAddr {
     /// A unix address.
     Unix(UnixAddr),
 
+    /// A socket passed by systemd.
+    Systemd(SystemdAddr),
+
     /// A duplex address.
     #[cfg(feature = "duplex")]
     Duplex(DuplexAddr),
@@ -128,6 +138,7 @@ impl fmt::Display for BindAddr {
         match self {
             BindAddr::Ip(addr) => write!(f, "ip/{addr}"),
             BindAddr::If(addr) => write!(f, "if/{addr}"),
+            BindAddr::Systemd(addr) => write!(f, "systemd/{addr}"),
             BindAddr::Unix(addr) => match addr.path() {
                 Some(path) => write!(f, "unix/{}", path.display()),
                 None => f.write_str("unix/"),
@@ -188,6 +199,9 @@ impl FromStr for BindAddr {
                 Ok(BindAddr::Unix(UnixAddr::from_pathbuf(PathBuf::from(rest))))
             }
             "unix" => Err(invalid()),
+            "systemd" => SystemdAddr::parse(rest)
+                .map(BindAddr::Systemd)
+                .ok_or_else(invalid),
             #[cfg(feature = "duplex")]
             "duplex" if rest.is_empty() => Ok(BindAddr::Duplex(DuplexAddr::new())),
             #[cfg(feature = "duplex")]
@@ -303,6 +317,8 @@ mod tests {
             "if/eth0:3000?version=V4",
             "unix//run/app.sock",
             "unix/relative.sock",
+            "systemd/app.socket",
+            "systemd/web:1",
         ] {
             assert_eq!(parse(input).unwrap().to_string(), input);
         }
@@ -331,6 +347,10 @@ mod tests {
             "if/:3000",
             "if/eth0:port",
             "unix/",
+            "systemd/",
+            "systemd/:1",
+            "systemd/web:first",
+            "systemd/web:1:2",
         ] {
             assert!(matches!(parse(input), Err(InvalidAddress(_))), "{input}");
         }

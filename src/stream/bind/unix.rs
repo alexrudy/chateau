@@ -10,14 +10,16 @@ use crate::stream::unix::{UnixListener, UnixStream};
 
 /// A unix socket listener which removes its socket file when dropped.
 ///
-/// The file is only removed if it is still the one created by this listener, so that a
+/// Listeners for sockets passed by systemd never remove the file, which systemd owns.
+///
+/// For other listeners, the file is only removed if it is still the one created by this listener, so that a
 /// socket since created at the same path is left alone. Nothing is removed if the process
 /// exits without dropping the listener; binding the same path again removes the stale file.
 #[derive(Debug)]
 pub struct BindUnixListener {
     listener: UnixListener,
-    path: PathBuf,
-    file: FileId,
+    /// The socket file to remove, if this listener created it.
+    created: Option<(PathBuf, FileId)>,
 }
 
 impl BindUnixListener {
@@ -32,9 +34,16 @@ impl BindUnixListener {
 
         Ok(Self {
             listener,
-            path,
-            file,
+            created: Some((path, file)),
         })
+    }
+
+    /// Wrap a listener whose socket file belongs to someone else.
+    pub(super) fn inherited(listener: UnixListener) -> Self {
+        Self {
+            listener,
+            created: None,
+        }
     }
 
     pub(super) fn listener_mut(&mut self) -> &mut UnixListener {
@@ -53,12 +62,14 @@ impl Deref for BindUnixListener {
 impl Drop for BindUnixListener {
     // This runs while the socket is still open, so its inode can't have been reused.
     fn drop(&mut self) {
-        let ours = fs::symlink_metadata(&self.path)
-            .is_ok_and(|metadata| FileId::of(&metadata) == self.file);
+        let Some((path, file)) = &self.created else {
+            return;
+        };
+        let ours = fs::symlink_metadata(path).is_ok_and(|metadata| FileId::of(&metadata) == *file);
 
         if ours {
-            if let Err(error) = fs::remove_file(&self.path) {
-                tracing::warn!(path = %self.path.display(), "unable to remove socket file: {error}");
+            if let Err(error) = fs::remove_file(path) {
+                tracing::warn!(path = %path.display(), "unable to remove socket file: {error}");
             }
         }
     }

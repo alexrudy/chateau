@@ -15,7 +15,7 @@ use crate::server::Accept;
 use crate::stream::tcp::{TcpListener, TcpStream};
 use crate::stream::unix::{UnixAddr, UnixStream};
 
-use super::{BindAddr, BindUnixListener, InterfaceAddr, interface};
+use super::{BindAddr, BindUnixListener, InterfaceAddr, interface, systemd};
 
 /// An error binding a [`BindAddr`].
 #[derive(Debug, thiserror::Error)]
@@ -55,6 +55,9 @@ impl BindAddr {
     ///
     /// # Errors
     ///
+    /// A systemd address is an error if systemd didn't pass a matching socket to this
+    /// process, or if the socket already has a listener.
+    ///
     /// Duplex addresses always return [`BindError::Unsupported`].
     pub async fn bind(&self) -> Result<BindListener, BindError> {
         let failed = |source| BindError::Bind {
@@ -76,6 +79,7 @@ impl BindAddr {
                     .map(BindListener::Unix)
                     .map_err(failed);
             }
+            BindAddr::Systemd(address) => return systemd::listen(address).map_err(failed),
             #[cfg(feature = "duplex")]
             BindAddr::Duplex(_) => return Err(BindError::Unsupported(self.clone())),
         };
