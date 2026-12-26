@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.6](https://github.com/alexrudy/chateau/compare/v0.5.5...v0.5.6) - 2026-12-26
+
+### Other
+
+- Support systemd binding
+- Support for generalized bind listening
+- Move bind into a bind-addr feature
+- Support for a bind address format like caddy's
+
 ## [0.5.5](https://github.com/alexrudy/chateau/compare/v0.5.4...v0.5.5) - 2026-12-26
 
 ### Other
