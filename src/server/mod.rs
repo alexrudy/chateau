@@ -40,6 +40,7 @@
 //! task, ensuring it gets driven to completion.
 
 use std::marker::PhantomData;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -98,7 +99,7 @@ pub struct Server<A, P, S, R, E> {
     protocol: P,
     make_service: S,
     executor: E,
-    accept_policy: Box<dyn AcceptPolicy>,
+    accept_policy: AssertUnwindSafe<Box<dyn AcceptPolicy>>,
     request: PhantomData<fn(R) -> ()>,
 }
 
@@ -116,7 +117,7 @@ impl Server<(), (), (), (), ()> {
             protocol: Default::default(),
             make_service: Default::default(),
             executor: Default::default(),
-            accept_policy: Box::new(DefaultAcceptPolicy::default()),
+            accept_policy: AssertUnwindSafe(Box::new(DefaultAcceptPolicy::default())),
             request: Default::default(),
         }
     }
@@ -130,7 +131,7 @@ impl<A, P, S, R, E> Server<A, P, S, R, E> {
             protocol,
             make_service,
             executor,
-            accept_policy: Box::new(DefaultAcceptPolicy::default()),
+            accept_policy: AssertUnwindSafe(Box::new(DefaultAcceptPolicy::default())),
             request: PhantomData,
         }
     }
@@ -147,7 +148,7 @@ impl<A, P, S, R, E> Server<A, P, S, R, E> {
     where
         Policy: AcceptPolicy + 'static,
     {
-        self.accept_policy = Box::new(policy);
+        self.accept_policy = AssertUnwindSafe(Box::new(policy));
         self
     }
 

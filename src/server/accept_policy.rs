@@ -21,13 +21,16 @@ pub enum AcceptAction {
 
 /// Decides how the server reacts to accept errors.
 ///
+/// Policies must be `Send + Sync`, so that the [`Server`](super::Server) stays `Sync`.
+/// A policy which needs mutable state can use atomics or a `Mutex`.
+///
 /// Closures of the form `FnMut(&io::Error) -> AcceptAction` implement this trait,
 /// so a stateless policy can be a closure. A stateful policy can implement the
 /// trait directly.
 ///
 /// The server only consults the policy for errors which are [`io::Error`]s. Any
 /// other error fails the server.
-pub trait AcceptPolicy: Send {
+pub trait AcceptPolicy: Send + Sync {
     /// Decide what to do after an accept error.
     fn on_error(&mut self, error: &io::Error) -> AcceptAction;
 
@@ -39,7 +42,7 @@ pub trait AcceptPolicy: Send {
 
 impl<F> AcceptPolicy for F
 where
-    F: FnMut(&io::Error) -> AcceptAction + Send,
+    F: FnMut(&io::Error) -> AcceptAction + Send + Sync,
 {
     fn on_error(&mut self, error: &io::Error) -> AcceptAction {
         self(error)

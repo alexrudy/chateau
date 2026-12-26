@@ -1117,6 +1117,15 @@ async fn graceful_without_a_timeout_waits_indefinitely() {
 }
 
 // ---------------------------------------------------------------------------
+// Auto traits
+// ---------------------------------------------------------------------------
+
+// A server stays Send, Sync and UnwindSafe when its accept policy is boxed, so
+// adding a policy does not change these for callers.
+static_assertions::assert_impl_all!(MockServer: Send, Sync, std::panic::UnwindSafe, std::panic::RefUnwindSafe);
+static_assertions::assert_impl_all!(Box<dyn AcceptPolicy>: Send, Sync);
+
+// ---------------------------------------------------------------------------
 // Accept policies
 // ---------------------------------------------------------------------------
 
