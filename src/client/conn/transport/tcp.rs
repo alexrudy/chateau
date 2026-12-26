@@ -24,8 +24,9 @@ use tokio::task::JoinError;
 use tracing::{Instrument, trace, warn};
 
 use crate::BoxError;
-use crate::client::conn::dns::{IpVersion, SocketAddrs};
+use crate::client::conn::dns::SocketAddrs;
 use crate::happy_eyeballs::{EyeballSet, HappyEyeballsError};
+use crate::info::ip::IpVersion;
 use crate::stream::tcp::TcpStream;
 
 /// A trait for resolving a TCP address from a request.
