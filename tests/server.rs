@@ -15,7 +15,10 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use chateau::rt::Executor;
-use chateau::server::{Accept, Connection, Protocol, Server, ServerError};
+use chateau::server::{
+    Accept, AcceptAction, AcceptPolicy, Connection, DefaultAcceptPolicy, Protocol, Server,
+    ServerError,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::advance;
 use tower::Service;
@@ -244,7 +247,10 @@ impl Dialer {
     }
 
     fn fail_accept(&self) {
-        let error = io::Error::other("listener broke");
+        self.fail_accept_with(io::Error::other("listener broke"));
+    }
+
+    fn fail_accept_with(&self, error: io::Error) {
         assert!(self.sender.send(Err(error)).is_ok(), "acceptor is gone");
     }
 
@@ -377,6 +383,13 @@ struct Harness {
 }
 
 fn server() -> (Harness, MockServer) {
+    server_with(DefaultAcceptPolicy::default())
+}
+
+fn server_with<P>(policy: P) -> (Harness, MockServer)
+where
+    P: AcceptPolicy + 'static,
+{
     let (dialer, acceptor) = acceptor();
     let make = MakeControl::default();
     let executor = ManualExecutor::default();
@@ -385,7 +398,8 @@ fn server() -> (Harness, MockServer) {
         MockProtocol,
         MockMake(make.clone()),
         executor.clone(),
-    );
+    )
+    .with_accept_policy(policy);
     let harness = Harness {
         dialer,
         make,
@@ -409,6 +423,14 @@ fn signal() -> (
     (tx, async move {
         rx.await.expect("shutdown trigger dropped");
     })
+}
+
+fn serving_with<P>(policy: P) -> (Harness, Task<impl Future<Output = Result<(), ServerError>>>)
+where
+    P: AcceptPolicy + 'static,
+{
+    let (harness, server) = server_with(policy);
+    (harness, Task::new(server.into_future()))
 }
 
 fn graceful() -> (
@@ -1092,4 +1114,183 @@ async fn graceful_without_a_timeout_waits_indefinitely() {
 
     advance(LONG_TIME).await;
     assert!(server.poll().is_pending());
+}
+
+// ---------------------------------------------------------------------------
+// Auto traits
+// ---------------------------------------------------------------------------
+
+// A server stays Send, Sync and UnwindSafe when its accept policy is boxed, so
+// adding a policy does not change these for callers.
+static_assertions::assert_impl_all!(MockServer: Send, Sync, std::panic::UnwindSafe, std::panic::RefUnwindSafe);
+static_assertions::assert_impl_all!(Box<dyn AcceptPolicy>: Send, Sync);
+
+// ---------------------------------------------------------------------------
+// Accept policies
+// ---------------------------------------------------------------------------
+
+#[test]
+fn closure_policy_can_skip_an_accept_error() {
+    let (h, mut server) = serving_with(|_: &io::Error| AcceptAction::Continue);
+    h.dialer
+        .fail_accept_with(io::Error::from(io::ErrorKind::ConnectionAborted));
+    let connection = h.dialer.connect();
+
+    assert!(server.poll().is_pending());
+    assert!(connection.is_served());
+}
+
+/// Tolerates two errors in a row, and gives up on the third. A success resets the count.
+#[derive(Default)]
+struct Patience {
+    errors: usize,
+    successes: Arc<AtomicUsize>,
+}
+
+impl AcceptPolicy for Patience {
+    fn on_error(&mut self, _: &io::Error) -> AcceptAction {
+        self.errors += 1;
+        if self.errors > 2 {
+            AcceptAction::Fail
+        } else {
+            AcceptAction::Continue
+        }
+    }
+
+    fn on_success(&mut self) {
+        self.errors = 0;
+        self.successes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn stateful_policy_counts_errors_and_resets_on_success() {
+    let successes = Arc::new(AtomicUsize::new(0));
+    let policy = Patience {
+        errors: 0,
+        successes: Arc::clone(&successes),
+    };
+    let (h, mut server) = serving_with(policy);
+
+    h.dialer
+        .fail_accept_with(io::Error::from(io::ErrorKind::ConnectionReset));
+    h.dialer
+        .fail_accept_with(io::Error::from(io::ErrorKind::ConnectionReset));
+    let connection = h.dialer.connect();
+    assert!(server.poll().is_pending());
+    assert!(connection.is_served());
+    assert_eq!(successes.load(Ordering::SeqCst), 1);
+
+    h.dialer
+        .fail_accept_with(io::Error::from(io::ErrorKind::ConnectionReset));
+    h.dialer
+        .fail_accept_with(io::Error::from(io::ErrorKind::ConnectionReset));
+    assert!(server.poll().is_pending());
+
+    h.dialer
+        .fail_accept_with(io::Error::from(io::ErrorKind::ConnectionReset));
+    assert_error(server.poll(), "accept error: connection reset");
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn default_policy_backs_off_when_out_of_file_descriptors() {
+    let (h, mut server) = serving();
+    h.dialer
+        .fail_accept_with(io::Error::from_raw_os_error(libc::EMFILE));
+    assert!(server.poll().is_pending());
+
+    // The connection waits in the backlog while the server backs off.
+    let connection = h.dialer.connect();
+    assert!(server.poll().is_pending());
+    assert!(!connection.is_served());
+
+    advance(Duration::from_millis(2)).await;
+    assert!(server.poll().is_pending());
+    assert!(connection.is_served());
+}
+
+#[tokio::test(start_paused = true)]
+async fn graceful_shutdown_does_not_wait_out_an_accept_backoff() {
+    let (h, server) = server_with(|_: &io::Error| AcceptAction::Backoff(LONG_TIME));
+    let (trigger, signal) = signal();
+    let mut task = Task::new(server.with_graceful_shutdown(signal).into_future());
+
+    h.dialer
+        .fail_accept_with(io::Error::other("listener broke"));
+    assert!(task.poll().is_pending());
+
+    trigger.send(()).unwrap();
+    assert_ok(task.poll());
+}
+
+#[cfg(unix)]
+mod default_policy {
+    use super::*;
+
+    fn out_of_file_descriptors() -> io::Error {
+        io::Error::from_raw_os_error(libc::EMFILE)
+    }
+
+    fn delay(action: AcceptAction) -> Duration {
+        match action {
+            AcceptAction::Backoff(delay) => delay,
+            other => panic!("expected a backoff, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn backoff_doubles_and_is_capped() {
+        let mut policy = DefaultAcceptPolicy::default();
+        let delays: Vec<Duration> = (0..12)
+            .map(|_| delay(policy.on_error(&out_of_file_descriptors())))
+            .collect();
+
+        assert_eq!(
+            delays[..3],
+            [
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Duration::from_millis(4)
+            ]
+        );
+        assert_eq!(delays[11], Duration::from_secs(1));
+    }
+
+    #[test]
+    fn success_resets_the_backoff() {
+        let mut policy = DefaultAcceptPolicy::default();
+        for _ in 0..3 {
+            policy.on_error(&out_of_file_descriptors());
+        }
+        policy.on_success();
+        assert_eq!(
+            delay(policy.on_error(&out_of_file_descriptors())),
+            Duration::from_millis(1)
+        );
+    }
+
+    #[test]
+    fn abandoned_connections_are_skipped() {
+        let mut policy = DefaultAcceptPolicy::default();
+        for kind in [
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::Interrupted,
+        ] {
+            assert_eq!(
+                policy.on_error(&io::Error::from(kind)),
+                AcceptAction::Continue
+            );
+        }
+    }
+
+    #[test]
+    fn other_errors_fail() {
+        let mut policy = DefaultAcceptPolicy::default();
+        assert_eq!(
+            policy.on_error(&io::Error::other("listener broke")),
+            AcceptAction::Fail
+        );
+    }
 }

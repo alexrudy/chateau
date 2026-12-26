@@ -41,6 +41,9 @@ features = ["tls12"]
 default-features = false
 optional = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 static-assertions = { version = "1", package = "static_assertions" }
 webpki-roots.version = "1.0"
