@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.5](https://github.com/alexrudy/chateau/compare/v0.5.4...v0.5.5) - 2026-12-26
+
+### Other
+
+- Cover more error cases in the default policy
+
 ## [0.5.4](https://github.com/alexrudy/chateau/compare/v0.5.3...v0.5.4) - 2026-12-26
 
 ### Other
