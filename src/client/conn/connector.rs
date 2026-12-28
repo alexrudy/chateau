@@ -725,7 +725,7 @@ mod tests {
                 "eager multiplex answer should be false"
             );
 
-            let mut connector = Box::pin(connector);
+            let mut connector = std::pin::pin!(connector);
             let mut meta = ConnectorMeta::new();
             let notified = Cell::new(false);
 
@@ -764,7 +764,7 @@ mod tests {
                 "eager multiplex answer should be true"
             );
 
-            let mut connector = Box::pin(connector);
+            let mut connector = std::pin::pin!(connector);
             let mut meta = ConnectorMeta::new();
             let notified = Cell::new(false);
 
@@ -797,7 +797,7 @@ mod tests {
             let protocol = MockProtocol::default();
             let request = MockRequest;
 
-            let mut connector = Box::pin(Connector::new(transport, protocol, request));
+            let mut connector = std::pin::pin!(Connector::new(transport, protocol, request));
             let mut meta = ConnectorMeta::new();
             let notified = Cell::new(false);
 
@@ -830,7 +830,7 @@ mod tests {
             let protocol = MockProtocol::default();
             let request = MockRequest;
 
-            let mut connector = Box::pin(Connector::new(transport, protocol, request));
+            let mut connector = std::pin::pin!(Connector::new(transport, protocol, request));
             let mut meta = ConnectorMeta::new();
             let notified = Cell::new(false);
 
@@ -863,7 +863,7 @@ mod tests {
             let protocol = MockProtocol::new(true).with_ready_error();
             let request = MockRequest;
 
-            let mut connector = Box::pin(Connector::new(transport, protocol, request));
+            let mut connector = std::pin::pin!(Connector::new(transport, protocol, request));
             let mut meta = ConnectorMeta::new();
             let notified = Cell::new(false);
 
@@ -945,7 +945,7 @@ mod tests {
             let protocol = MockProtocol::new(true).with_handshake_error();
             let request = MockRequest;
 
-            let mut connector = Box::pin(Connector::new(transport, protocol, request));
+            let mut connector = std::pin::pin!(Connector::new(transport, protocol, request));
             let mut meta = ConnectorMeta::new();
             let notified = Cell::new(false);
 
