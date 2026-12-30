@@ -410,7 +410,7 @@ mod tests {
 
         let _request = "test_request";
         let future = ready(Ok::<SocketAddr, Infallible>(resolver.address));
-        let mut future = Box::pin(future);
+        let mut future = std::pin::pin!(future);
 
         match future.as_mut().poll(&mut cx) {
             Poll::Ready(Ok(result)) => assert_eq!(result, addr),
