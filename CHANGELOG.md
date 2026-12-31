@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.7](https://github.com/alexrudy/chateau/compare/v0.5.6...v0.5.7) - 2026-12-31
+
+### Fixed
+
+- Stop serving when all duplex clients are dropped
+
+### Other
+
+- Describe the closed duplex error by what it needs to do
+
 ## [0.5.6](https://github.com/alexrudy/chateau/compare/v0.5.5...v0.5.6) - 2026-12-30
 
 ### Other
