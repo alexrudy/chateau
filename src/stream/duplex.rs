@@ -239,6 +239,8 @@ impl DuplexIncoming {
     }
 }
 
+/// Once every [`DuplexClient`] is dropped, no more connections can arrive, and accepting
+/// returns a [`BrokenPipe`](io::ErrorKind::BrokenPipe) error.
 #[cfg(feature = "server")]
 impl Accept for DuplexIncoming {
     type Connection = DuplexStream;
@@ -257,7 +259,11 @@ impl Accept for DuplexIncoming {
                     return Poll::Ready(Ok(stream));
                 }
             } else {
-                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+                // This is permanent, so the error must be one which accept policies don't retry.
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "all duplex clients were dropped",
+                )));
             }
         }
     }
@@ -407,6 +413,8 @@ mod test {
     #[cfg(feature = "server")]
     #[test]
     fn accept_errors_when_clients_are_gone() {
+        use crate::server::{AcceptAction, AcceptPolicy, DefaultAcceptPolicy};
+
         let (client, mut incoming) = super::pair();
         abandon_connect(&client);
         drop(client);
@@ -414,7 +422,13 @@ mod test {
         let error = try_accept(&mut incoming)
             .expect("accept is ready")
             .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+
+        // The error is permanent, so a server must stop instead of retrying.
+        assert_eq!(
+            DefaultAcceptPolicy::default().on_error(&error),
+            AcceptAction::Fail
+        );
     }
 
     #[test]
