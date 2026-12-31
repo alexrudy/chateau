@@ -259,8 +259,7 @@ impl Accept for DuplexIncoming {
                     return Poll::Ready(Ok(stream));
                 }
             } else {
-                // Not `ConnectionReset`, which an accept policy takes to mean that a
-                // single connection was abandoned, and so tries to accept again.
+                // This is permanent, so the error must be one which accept policies don't retry.
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "all duplex clients were dropped",
