@@ -11,11 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Stop serving when all duplex clients are dropped
-
-### Other
-
-- Describe the closed duplex error by what it needs to do
+- *(server)* A server on a duplex listener stops with an accept error once every client is dropped, instead of retrying forever. The error kind is now `BrokenPipe`, where it was `ConnectionReset`.
 
 ## [0.5.6](https://github.com/alexrudy/chateau/compare/v0.5.5...v0.5.6) - 2026-12-30
 
