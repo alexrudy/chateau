@@ -806,12 +806,12 @@ mod everyone_released {
 }
 
 /// A leader whose connection turns out to have nothing to push to the pool.
-mod unreusable_connection {
+pub(super) mod unreusable_connection {
     use super::*;
     use crate::client::conn::Connection;
     use crate::client::conn::protocol::mock::{MockProtocolError, MockResponse};
 
-    struct Exclusive(MockSender);
+    pub(in crate::client::pool::manager) struct Exclusive(MockSender);
 
     impl Connection<MockRequest> for Exclusive {
         type Response = MockResponse;
@@ -842,7 +842,7 @@ mod unreusable_connection {
     }
 
     #[derive(Clone)]
-    struct ExclusiveProtocol;
+    pub(in crate::client::pool::manager) struct ExclusiveProtocol;
 
     impl tower::Service<MockStream> for ExclusiveProtocol {
         type Response = Exclusive;

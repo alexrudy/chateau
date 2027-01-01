@@ -5,8 +5,8 @@ msrv := `awk -F'"' '/^rust-version/{print $2}' Cargo.toml`
 pinned-stable := `awk -F'"' '/^channel/{print $2}' rust-toolchain.toml`
 rust := env("RUSTUP_TOOLCHAIN", pinned-stable)
 build := `cargo metadata --format-version=1 --no-deps | jq -r '.build_directory'`
-feature-set := "mock,tls-ring,server,client,duplex,codec"
-extended-features := "mock,tls,tls-ring,server,client,duplex,codec"
+feature-set := "mock,tls-ring,server,client,duplex,codec,metrics"
+extended-features := "mock,tls,tls-ring,server,client,duplex,codec,metrics"
 
 # Run all checks
 all: fmt check-all deny clippy examples docs test machete udeps msrv

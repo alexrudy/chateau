@@ -28,6 +28,7 @@ use super::PoolableConnection;
 use super::Pooled;
 use super::Token;
 use super::manager::ConnectionManagerConfig;
+use super::metrics::{CheckoutTimer, ConnectTimer, PoolMetrics};
 
 #[cfg(debug_assertions)]
 mod ids {
@@ -270,6 +271,10 @@ where
     /// Identifies this checkout to its manager, to hold a place in line to
     /// connect. `None` if this checkout will never need one.
     token: Option<Token>,
+    /// Records the result of this checkout.
+    timer: CheckoutTimer,
+    /// Records the connection attempt, which can outlive this checkout.
+    connect_timer: ConnectTimer,
     #[cfg(debug_assertions)]
     id: CheckoutId,
 }
@@ -318,6 +323,10 @@ where
                     // attempt continuing in the background, not a new one.
                     permit: std::mem::replace(this.permit, Permit::Unbounded),
                     token: *this.token,
+                    // No request is waiting for this checkout any more, but
+                    // the attempt is still worth recording.
+                    timer: CheckoutTimer::disabled(),
+                    connect_timer: std::mem::replace(this.connect_timer, ConnectTimer::disabled()),
                     #[cfg(debug_assertions)]
                     id: *this.id,
                 })
@@ -371,6 +380,8 @@ where
             // simultaneous connection attempts to observe.
             permit: Permit::Unbounded,
             token: None,
+            timer: CheckoutTimer::disabled(),
+            connect_timer: ConnectTimer::disabled(),
             #[cfg(debug_assertions)]
             id,
         }
@@ -381,6 +392,7 @@ where
         waiter: Receiver<Pooled<P::Connection, R>>,
         connection: P::Connection,
         request: R,
+        metrics: PoolMetrics,
     ) -> Self {
         #[cfg(debug_assertions)]
         let id = CheckoutId::new();
@@ -396,6 +408,8 @@ where
             // connector, so there is nothing to acquire a permit for.
             permit: Permit::Unbounded,
             token: None,
+            timer: CheckoutTimer::start(metrics),
+            connect_timer: ConnectTimer::disabled(),
             #[cfg(debug_assertions)]
             id,
         }
@@ -416,6 +430,7 @@ where
         turn: Receiver<()>,
         connector: Connector<T, P, R>,
         connecting_permits: Option<Arc<Semaphore>>,
+        metrics: PoolMetrics,
     ) -> Self {
         #[cfg(debug_assertions)]
         let id = CheckoutId::new();
@@ -431,6 +446,8 @@ where
             meta,
             permit: Permit::new(connecting_permits),
             token: Some(token),
+            timer: CheckoutTimer::start(metrics.clone()),
+            connect_timer: ConnectTimer::new(metrics),
             #[cfg(debug_assertions)]
             id,
         }
@@ -449,6 +466,7 @@ where
         connector: Connector<T, P, R>,
         config: &ConnectionManagerConfig,
         connecting_permits: Option<Arc<Semaphore>>,
+        metrics: PoolMetrics,
     ) -> Self {
         #[cfg(debug_assertions)]
         let id = CheckoutId::new();
@@ -471,6 +489,8 @@ where
             meta,
             permit: Permit::new(connecting_permits),
             token: Some(token),
+            timer: CheckoutTimer::start(metrics.clone()),
+            connect_timer: ConnectTimer::new(metrics),
             #[cfg(debug_assertions)]
             id,
         }
@@ -505,6 +525,7 @@ where
 
             if let WaitingPoll::Connected(connection) = ready!(this.waiter.as_mut().poll(cx)) {
                 debug!("connection recieved from waiter");
+                this.timer.finish("waited");
 
                 return Poll::Ready(Ok(connection));
             }
@@ -519,6 +540,7 @@ where
                 Poll::Ready(Err(ConnectorError::Unavailable))
             }
             CheckoutConnectingProj::Connected(conn) => {
+                this.timer.finish("idle");
                 this.waiter.close();
                 let (connection, request) = conn.take().expect("checkout request already taken");
                 this.inner.set(InnerCheckoutConnecting::Done(Some(request)));
@@ -530,12 +552,15 @@ where
             }
             CheckoutConnectingProj::Connecting(connector) => {
                 ready!(this.permit.poll_acquire(cx));
+                this.connect_timer.start();
 
                 let result = ready!(connector.as_mut().poll_connector(
                     {
                         let manager = this.manager.clone();
                         let token = *this.token;
+                        let connect_timer = &mut *this.connect_timer;
                         move |multiplex| {
+                            connect_timer.handshake();
                             trace!(
                                 "connection can be shared, telling manager to wait for handshake"
                             );
@@ -548,6 +573,12 @@ where
                     cx
                 ));
 
+                this.connect_timer.finish(&result);
+                this.timer.finish(if result.is_ok() {
+                    "connected"
+                } else {
+                    "failed"
+                });
                 this.waiter.close();
                 this.permit.release();
                 let request = connector.as_mut().take_request_pinned();
@@ -568,12 +599,15 @@ where
             CheckoutConnectingProj::ConnectingWithDelayDrop(Some(connector))
             | CheckoutConnectingProj::ConnectingDelayed(connector) => {
                 ready!(this.permit.poll_acquire(cx));
+                this.connect_timer.start();
 
                 let result = ready!(connector.as_mut().poll_connector(
                     {
                         let manager = this.manager.clone();
                         let token = *this.token;
+                        let connect_timer = &mut *this.connect_timer;
                         move |multiplex| {
+                            connect_timer.handshake();
                             trace!(
                                 "connection can be shared, telling manager to wait for handshake"
                             );
@@ -586,6 +620,12 @@ where
                     cx
                 ));
 
+                this.connect_timer.finish(&result);
+                this.timer.finish(if result.is_ok() {
+                    "connected"
+                } else {
+                    "failed"
+                });
                 this.waiter.close();
                 this.permit.release();
                 let request = connector.as_mut().take_request_if_present();

@@ -4,6 +4,7 @@
 //! and maintain the bookeeping necessary to provide connection sharing
 //! and re-use.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +26,7 @@ use super::key::TokenCounter;
 use super::lock::ArcMutex;
 use super::lock::ArcMutexGuard;
 use super::lock::WeakMutex;
+use super::metrics::PoolMetrics;
 
 pub use super::checkout::Checkout;
 
@@ -51,6 +53,15 @@ pub struct ConnectionManagerConfig {
     /// than connections held open at rest. `None` means there is no limit.
     pub max_connecting_per_host: Option<usize>,
 
+    /// A name for this pool, used as the `pool` label on its metrics.
+    ///
+    /// Use a fixed name, not one built from a host or address, because metrics
+    /// are kept for every name ever used. Without a name, the pool emits no
+    /// metrics unless they are enabled for the whole program with
+    /// `chateau::metrics::set_unnamed_pools`. This has no effect unless the
+    /// `metrics` feature is enabled.
+    pub name: Option<Cow<'static, str>>,
+
     /// How often a pool looks for hosts which are no longer in use, to forget
     /// them and close their expired connections.
     ///
@@ -73,6 +84,7 @@ impl Default for ConnectionManagerConfig {
             max_idle_per_host: 32,
             continue_after_preemption: true,
             max_connecting_per_host: None,
+            name: None,
             sweep_interval: default_sweep_interval(),
         }
     }
@@ -164,6 +176,7 @@ where
     tokens: TokenCounter,
     idle: IdleConnections<C, R>,
     config: Arc<ConnectionManagerConfig>,
+    metrics: PoolMetrics,
     /// Limits the number of simultaneous connection attempts to this host.
     /// `None` when [`ConnectionManagerConfig::max_connecting_per_host`] is
     /// unset, meaning there is no limit.
@@ -182,12 +195,15 @@ where
             .max_connecting_per_host
             .map(|limit| Arc::new(Semaphore::new(limit)));
 
+        let metrics = PoolMetrics::new(&config);
+
         ArcMutex::new(Self {
             waiting: VecDeque::new(),
             line: VecDeque::new(),
             tokens: TokenCounter::default(),
-            idle: IdleConnections::default(),
+            idle: IdleConnections::new(metrics.clone()),
             config,
+            metrics,
             connecting_permits,
         })
     }
@@ -206,7 +222,13 @@ where
         if let Some(connection) = manager.pop() {
             trace!("connection found in pool");
             let request = connector.into_request();
-            return Checkout::new_connected(manager.downgrade(), rx, connection, request);
+            return Checkout::new_connected(
+                manager.downgrade(),
+                rx,
+                connection,
+                request,
+                manager.metrics.clone(),
+            );
         }
 
         trace!("checkout interested in pooled connections");
@@ -230,6 +252,7 @@ where
                 turn,
                 connector,
                 manager.connecting_permits.clone(),
+                manager.metrics.clone(),
             )
         } else {
             trace!("connecting to host");
@@ -240,6 +263,7 @@ where
                 connector,
                 &manager.config,
                 manager.connecting_permits.clone(),
+                manager.metrics.clone(),
             )
         }
     }
@@ -364,6 +388,9 @@ where
 
 #[cfg(all(test, feature = "mock"))]
 mod leader_follower;
+
+#[cfg(all(test, feature = "mock", feature = "metrics"))]
+mod metrics;
 
 #[cfg(all(test, feature = "mock"))]
 mod tests {
