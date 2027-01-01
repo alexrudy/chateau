@@ -64,7 +64,9 @@ pub const POOL_CONNECT_SECONDS: &str = "chateau_pool_connect_seconds";
 ///
 /// A multiplexed connection is counted for as long as the pool can share it, even
 /// while it is serving requests. Connections which have expired or been closed by the
-/// peer are counted until the pool next looks for a connection to the same host.
+/// peer are counted until the pool next looks for a connection to the same host, or
+/// sweeps every host (see
+/// [`PoolConfig::sweep_interval`](crate::client::PoolConfig::sweep_interval)).
 pub const POOL_IDLE_CONNECTIONS: &str = "chateau_pool_idle_connections";
 
 /// Idle connections which the pool dropped instead of giving them to a request.

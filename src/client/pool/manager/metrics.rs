@@ -277,6 +277,42 @@ async fn discards() {
     assert_eq!(discarded("closed"), Some(1.0));
 }
 
+#[tokio::test]
+async fn sweeping_counts_discards() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = set_default_local_recorder(&recorder);
+
+    for (reason, idle_timeout) in [
+        ("closed", None),
+        ("expired", Some(Duration::from_millis(1))),
+    ] {
+        let mut manager = Manager::new(ConnectionManagerConfig {
+            idle_timeout,
+            ..config(Some("a"))
+        });
+        let conn = manager
+            .checkout(MockTransport::reusable().connector(MockRequest))
+            .await
+            .unwrap();
+        if reason == "closed" {
+            conn.close();
+        }
+        drop(conn);
+        std::thread::sleep(Duration::from_millis(10));
+        changes(&snapshotter);
+
+        assert!(manager.prune());
+        assert_eq!(
+            changes(&snapshotter),
+            expect([
+                (POOL_DISCARDED, &format!("a,{reason}"), 1.0),
+                (POOL_IDLE_CONNECTIONS, "a", -1.0),
+            ])
+        );
+    }
+}
+
 /// The only test which changes the setting, because it applies to the whole process.
 #[tokio::test]
 async fn unnamed_pools_are_opt_in() {

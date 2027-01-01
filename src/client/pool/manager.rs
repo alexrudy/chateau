@@ -61,6 +61,20 @@ pub struct ConnectionManagerConfig {
     /// `chateau::metrics::set_unnamed_pools`. This has no effect unless the
     /// `metrics` feature is enabled.
     pub name: Option<Cow<'static, str>>,
+
+    /// How often a pool looks for hosts which are no longer in use, to forget
+    /// them and close their expired connections.
+    ///
+    /// This is the minimum time between sweeps, which happen during a checkout
+    /// for any host. Zero means every checkout, and `None` means never. It has
+    /// no effect on a connection manager used without a pool, which only has
+    /// one host.
+    #[cfg_attr(feature = "serde", serde(default = "default_sweep_interval"))]
+    pub sweep_interval: Option<Duration>,
+}
+
+fn default_sweep_interval() -> Option<Duration> {
+    Some(Duration::from_secs(60))
 }
 
 impl Default for ConnectionManagerConfig {
@@ -71,6 +85,7 @@ impl Default for ConnectionManagerConfig {
             continue_after_preemption: true,
             max_connecting_per_host: None,
             name: None,
+            sweep_interval: default_sweep_interval(),
         }
     }
 }
@@ -120,6 +135,18 @@ where
         P: Protocol<T::IO, R, Connection = C> + Send + 'static,
     {
         InnerConnectionManager::checkout(&mut self.inner.lock(), connector)
+    }
+
+    /// Drop idle connections which have expired or closed, and return `true`
+    /// if that leaves nothing worth keeping this manager for.
+    ///
+    /// Checkouts, and connections which will come back here, refer to their
+    /// manager. While there are any, it is in use, and is left alone.
+    pub(super) fn prune(&mut self) -> bool {
+        self.inner.get_mut().is_some_and(|inner| {
+            inner.idle.prune(inner.config.idle_timeout);
+            inner.idle.is_empty()
+        })
     }
 }
 

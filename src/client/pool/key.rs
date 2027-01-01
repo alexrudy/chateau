@@ -50,6 +50,11 @@ where
     pub fn insert(&mut self, key: K) -> Token {
         *self.map.entry(key).or_insert_with(|| self.counter.issue())
     }
+
+    /// Forget every key whose token does not satisfy `keep`.
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(Token) -> bool) {
+        self.map.retain(|_, token| keep(*token));
+    }
 }
 
 #[cfg(test)]
