@@ -126,6 +126,13 @@ impl<T> ArcMutex<T> {
     pub fn lock(&self) -> ArcMutexGuard<T> {
         ArcMutexGuard(self.0.lock_arc())
     }
+
+    /// Access the value without locking, if this is the only reference to it.
+    ///
+    /// Returns `None` if there are any other references, including weak ones.
+    pub(in crate::client) fn get_mut(&mut self) -> Option<&mut T> {
+        Arc::get_mut(&mut self.0).map(|mutex| mutex.get_mut())
+    }
 }
 
 /// ArcMutexGuard is a guard that provides mutable access to the value inside the ArcMutex.

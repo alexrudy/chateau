@@ -23,6 +23,14 @@ impl<T> Idle<T> {
     }
 }
 
+/// Connections which became idle before this instant have expired. `None` if
+/// connections do not expire, which a timeout of zero also means.
+fn expired_before(idle_timeout: Option<Duration>) -> Option<Instant> {
+    idle_timeout
+        .filter(|timeout| !timeout.is_zero())
+        .and_then(|timeout| Instant::now().checked_sub(timeout))
+}
+
 #[derive(Debug)]
 pub(super) struct IdleConnections<T, B> {
     inner: VecDeque<Idle<T>>,
@@ -55,17 +63,12 @@ impl<T, B> IdleConnections<T, B> {
         let mut idle_entry = None;
 
         if !self.is_empty() {
-            let exipred = idle_timeout
-                .filter(|timeout| timeout.as_secs_f64() > 0.0)
-                .and_then(|timeout| {
-                    let now: Instant = Instant::now();
-                    now.checked_sub(timeout)
-                });
+            let expired = expired_before(idle_timeout);
 
             trace!("checking {} idle connections", self.len());
 
             while let Some(entry) = self.inner.pop_front() {
-                if exipred.map(|expired| entry.at < expired).unwrap_or(false) {
+                if expired.is_some_and(|expired| entry.at < expired) {
                     trace!("found expired connection");
                     empty = true;
                     break;
@@ -88,6 +91,18 @@ impl<T, B> IdleConnections<T, B> {
         }
 
         idle_entry
+    }
+
+    /// Drop the connections which have expired or closed.
+    pub(super) fn prune(&mut self, idle_timeout: Option<Duration>)
+    where
+        T: PoolableConnection<B>,
+        B: Send + 'static,
+    {
+        let expired = expired_before(idle_timeout);
+        self.inner.retain(|entry| {
+            !expired.is_some_and(|expired| entry.at < expired) && entry.inner.is_open()
+        });
     }
 
     pub(super) fn len(&self) -> usize {
