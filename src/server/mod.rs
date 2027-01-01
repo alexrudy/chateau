@@ -58,6 +58,8 @@ pub use self::accept_policy::{AcceptAction, AcceptPolicy, DefaultAcceptPolicy};
 pub use self::builder::{NeedsAcceptor, NeedsExecutor, NeedsProtocol, NeedsService};
 pub use self::conn::drivers::{ConnectionDriver, ServerExecutor};
 pub use self::conn::drivers::{GracefulConnectionDriver, GracefulServerExecutor};
+#[cfg(feature = "metrics")]
+pub use self::metrics::{MeteredAcceptor, MeteredConnection, MeteredProtocol};
 
 /// Trait for accepting new connections from raw streams.
 pub use self::conn::Accept;
@@ -71,6 +73,8 @@ mod builder;
 #[cfg(feature = "codec")]
 pub mod codec;
 pub mod conn;
+#[cfg(feature = "metrics")]
+mod metrics;
 
 /// A server that can accept connections, and run each connection
 /// using a [tower::Service].

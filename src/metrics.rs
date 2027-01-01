@@ -1,7 +1,7 @@
 //! Metrics emitted by chateau, through the [`metrics`](https://docs.rs/metrics) facade.
 //!
 //! Nothing is recorded until the application installs a recorder. Install it before
-//! sending requests: anything which happens earlier is not counted.
+//! sending or serving requests: anything which happens earlier is not counted.
 //!
 //! # Which pools emit metrics
 //!
@@ -24,12 +24,20 @@
 //! chateau::metrics::set_unnamed_pools(true);
 //! ```
 //!
+//! # Which servers emit metrics
+//!
+//! Servers emit metrics if they are built with
+//! [`Server::with_metrics`](crate::server::Server::with_metrics), which takes the name
+//! for their `server` label.
+//!
+//! # Labels
+//!
 //! No label ever holds an address or host name. There can be any number of those, and a
 //! recorder keeps every label value it has seen.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ::metrics::{Unit, describe_counter, describe_gauge, describe_histogram};
+use ::metrics::{Gauge, Unit, describe_counter, describe_gauge, describe_histogram};
 
 /// Finished checkouts, each of which is one request asking the pool for a connection.
 ///
@@ -75,7 +83,29 @@ pub const POOL_IDLE_CONNECTIONS: &str = "chateau_pool_idle_connections";
 /// `over_limit` (too many idle connections for the host).
 pub const POOL_DISCARDED: &str = "chateau_pool_discarded_total";
 
+/// Connections which a server's acceptor returned.
+///
+/// The label `result` is `ok` or `error`. Errors are counted whether or not the server's
+/// [`AcceptPolicy`](crate::server::AcceptPolicy) lets it continue.
+pub const SERVER_ACCEPTS: &str = "chateau_server_accepts_total";
+
+/// Connections which a server is serving now.
+///
+/// This doesn't include connections which are waiting for the make service.
+pub const SERVER_OPEN_CONNECTIONS: &str = "chateau_server_open_connections";
+
+/// Time that finished connections were open for.
+///
+/// The label `outcome` is `ok`, `error`, or `cancelled` for a connection which was
+/// dropped before it finished, such as when a graceful shutdown times out. Whether a
+/// peer which disconnects abruptly is an `error` depends on the protocol.
+///
+/// Connections can stay open for much longer than requests take, so this may need
+/// different histogram buckets from the other durations.
+pub const SERVER_CONNECTION_SECONDS: &str = "chateau_server_connection_seconds";
+
 /// The `pool` label for pools which have no name.
+#[cfg(feature = "client")]
 pub(crate) const UNNAMED_POOL: &str = "unnamed";
 
 static UNNAMED_POOLS: AtomicBool = AtomicBool::new(false);
@@ -95,6 +125,26 @@ pub fn set_unnamed_pools(enabled: bool) {
 /// Whether pools without a name emit metrics. See [`set_unnamed_pools`].
 pub fn unnamed_pools() -> bool {
     UNNAMED_POOLS.load(Ordering::Relaxed)
+}
+
+/// Adds one to a gauge until dropped.
+///
+/// It keeps the gauge it incremented, so that the same one is decremented even if the
+/// recorder or the settings change in the meantime.
+#[derive(Debug)]
+pub(crate) struct GaugeGuard(Gauge);
+
+impl GaugeGuard {
+    pub(crate) fn new(gauge: Gauge) -> Self {
+        gauge.increment(1.0);
+        Self(gauge)
+    }
+}
+
+impl Drop for GaugeGuard {
+    fn drop(&mut self) {
+        self.0.decrement(1.0);
+    }
 }
 
 /// Register descriptions and units with the current recorder.
@@ -126,5 +176,18 @@ pub fn describe() {
     describe_counter!(
         POOL_DISCARDED,
         "Idle connections dropped by the pool, by reason"
+    );
+    describe_counter!(
+        SERVER_ACCEPTS,
+        "Connections returned by a server's acceptor, by result"
+    );
+    describe_gauge!(
+        SERVER_OPEN_CONNECTIONS,
+        "Connections which a server is serving now"
+    );
+    describe_histogram!(
+        SERVER_CONNECTION_SECONDS,
+        Unit::Seconds,
+        "Time that finished connections were open for"
     );
 }

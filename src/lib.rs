@@ -81,7 +81,7 @@
 //! - `server`: Enables server functionality
 //! - `bind-addr`: Parses and binds Caddy-like address strings, including systemd sockets, and enables `server` (off by default)
 //! - `codec`: Provides framed protocol support using tokio-util codecs
-//! - `metrics`: Emits connection pool metrics through the `metrics` crate (off by default). See the `metrics` module.
+//! - `metrics`: Emits client pool and server connection metrics through the `metrics` crate (off by default). See the `metrics` module.
 //! - `tls`: Enables TLS support using rustls
 //! - `tls-ring`: Use ring as the crypto backend for TLS
 //! - `tls-aws-lc`: Use AWS-LC as the crypto backend for TLS
@@ -112,7 +112,7 @@ pub mod framed;
 #[cfg(feature = "happy_eyeballs")]
 pub(crate) mod happy_eyeballs;
 pub mod info;
-#[cfg(all(feature = "metrics", feature = "client"))]
+#[cfg(all(feature = "metrics", any(feature = "client", feature = "server")))]
 pub mod metrics;
 #[cfg(feature = "server")]
 mod notify;

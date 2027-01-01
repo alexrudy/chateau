@@ -1329,3 +1329,205 @@ mod default_policy {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Metrics
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "metrics")]
+mod metrics {
+    use std::collections::BTreeMap;
+
+    use ::metrics::set_default_local_recorder;
+    use chateau::metrics::{SERVER_ACCEPTS, SERVER_CONNECTION_SECONDS, SERVER_OPEN_CONNECTIONS};
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
+
+    use super::*;
+
+    /// Everything recorded since the last call, as `name{label,...}` to a number.
+    /// Histograms give their number of samples, and gauges give their change.
+    fn changes(snapshotter: &Snapshotter) -> BTreeMap<String, f64> {
+        let snapshot = snapshotter.snapshot().into_vec().into_iter();
+        snapshot
+            .map(|(key, _, _, value)| {
+                let labels: Vec<_> = key.key().labels().map(|label| label.value()).collect();
+                let value = match value {
+                    DebugValue::Counter(count) => count as f64,
+                    DebugValue::Gauge(value) => value.into_inner(),
+                    DebugValue::Histogram(samples) => samples.len() as f64,
+                };
+                (
+                    format!("{}{{{}}}", key.key().name(), labels.join(",")),
+                    value,
+                )
+            })
+            .filter(|(_, value)| *value != 0.0)
+            .collect()
+    }
+
+    fn expect<const N: usize>(entries: [(&str, &str, f64); N]) -> BTreeMap<String, f64> {
+        entries
+            .into_iter()
+            .map(|(name, labels, value)| (format!("{name}{{{labels}}}"), value))
+            .collect()
+    }
+
+    #[test]
+    fn connections_are_measured_by_outcome() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = set_default_local_recorder(&recorder);
+
+        let (h, server) = server();
+        let mut server = Task::new(server.with_metrics("a").into_future());
+        let connections = [h.dialer.connect(), h.dialer.connect(), h.dialer.connect()];
+        assert!(server.poll().is_pending());
+        h.executor.run();
+        assert_eq!(
+            changes(&snapshotter),
+            expect([
+                (SERVER_ACCEPTS, "a,ok", 3.0),
+                (SERVER_OPEN_CONNECTIONS, "a", 3.0),
+            ])
+        );
+
+        connections[0].finish();
+        h.executor.run();
+        assert_eq!(
+            changes(&snapshotter),
+            expect([
+                (SERVER_CONNECTION_SECONDS, "a,ok", 1.0),
+                (SERVER_OPEN_CONNECTIONS, "a", -1.0),
+            ])
+        );
+
+        connections[1].fail();
+        h.executor.run();
+        assert_eq!(
+            changes(&snapshotter),
+            expect([
+                (SERVER_CONNECTION_SECONDS, "a,error", 1.0),
+                (SERVER_OPEN_CONNECTIONS, "a", -1.0),
+            ])
+        );
+
+        h.executor.tasks().clear();
+        assert!(connections[2].is_dropped());
+        assert_eq!(
+            changes(&snapshotter),
+            expect([
+                (SERVER_CONNECTION_SECONDS, "a,cancelled", 1.0),
+                (SERVER_OPEN_CONNECTIONS, "a", -1.0),
+            ])
+        );
+    }
+
+    #[test]
+    fn accept_errors_are_counted_when_the_server_continues() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = set_default_local_recorder(&recorder);
+
+        let (h, server) = server_with(|_: &io::Error| AcceptAction::Continue);
+        let mut server = Task::new(server.with_metrics("a").into_future());
+        h.dialer.fail_accept();
+        assert!(server.poll().is_pending());
+        assert_eq!(
+            changes(&snapshotter),
+            expect([(SERVER_ACCEPTS, "a,error", 1.0)])
+        );
+    }
+
+    #[test]
+    fn connections_waiting_for_a_service_are_not_open() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = set_default_local_recorder(&recorder);
+
+        let (h, server) = server();
+        let mut server = Task::new(server.with_metrics("a").into_future());
+        h.make.update(|make| make.hold_make = true);
+        h.dialer.connect();
+        assert!(server.poll().is_pending());
+        assert_eq!(
+            changes(&snapshotter),
+            expect([(SERVER_ACCEPTS, "a,ok", 1.0)])
+        );
+
+        h.make.update(|make| make.hold_make = false);
+        assert!(server.poll().is_pending());
+        assert_eq!(
+            changes(&snapshotter),
+            expect([(SERVER_OPEN_CONNECTIONS, "a", 1.0)])
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_reaches_the_connection() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = set_default_local_recorder(&recorder);
+
+        let (h, server) = server();
+        let (trigger, signal) = signal();
+        let mut server = Task::new(server.with_metrics("a").with_graceful_shutdown(signal));
+        let connection = h.dialer.connect();
+        connection.finish_on_shutdown();
+        assert!(server.poll().is_pending());
+        h.executor.run();
+        changes(&snapshotter);
+
+        trigger.send(()).unwrap();
+        assert!(server.poll().is_pending());
+        h.executor.run();
+        assert_eq!(connection.shutdowns(), 1);
+        assert_ok(server.poll());
+        assert_eq!(
+            changes(&snapshotter),
+            expect([
+                (SERVER_CONNECTION_SECONDS, "a,ok", 1.0),
+                (SERVER_OPEN_CONNECTIONS, "a", -1.0),
+            ])
+        );
+    }
+
+    /// The wrappers must work with real listeners, and not get in the way of `Send`.
+    #[tokio::test]
+    async fn builder_supports_metrics_on_tokio() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = Server::builder::<()>()
+            .with_acceptor(listener)
+            .with_protocol(DropProtocol)
+            .with_shared_service(tower::service_fn(|()| ready(Ok::<_, Infallible>(()))))
+            .with_tokio()
+            .with_metrics(String::from("a"));
+        tokio::spawn(server.into_future()).abort();
+    }
+
+    /// A protocol which closes every connection at once.
+    struct DropProtocol;
+
+    impl<S, IO> Protocol<S, IO, ()> for DropProtocol {
+        type Response = ();
+        type Error = io::Error;
+        type Connection = Closed;
+
+        fn serve_connection(&self, _: IO, _: S) -> Closed {
+            Closed
+        }
+    }
+
+    struct Closed;
+
+    impl Future for Closed {
+        type Output = io::Result<()>;
+
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Connection for Closed {
+        fn graceful_shutdown(self: Pin<&mut Self>) {}
+    }
+}
