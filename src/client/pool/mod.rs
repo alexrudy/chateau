@@ -20,7 +20,6 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -48,9 +47,6 @@ use super::conn::Connection;
 use super::conn::Connector;
 use super::conn::Protocol;
 use super::conn::Transport;
-
-/// How often a pool looks for keys which are no longer in use.
-const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Error building a key
 #[derive(Debug, thiserror::Error)]
@@ -90,8 +86,8 @@ pub trait Key<R>: Eq + std::hash::Hash + fmt::Debug {
 /// are always kept in the pool - there is no need to return dropped copies).
 ///
 /// The pool forgets a key once it has no open idle connections, no checkouts in progress, and no connections which
-/// are due to be returned. It looks for these keys during a checkout for any key, at most once a minute, so a pool
-/// which is no longer used keeps the keys it has.
+/// are due to be returned. It looks for these keys during a checkout for any key, at most once every
+/// [`sweep_interval`](ConnectionManagerConfig::sweep_interval), so a pool which is no longer used keeps the keys it has.
 #[derive(Debug)]
 pub struct Pool<C, R, K>
 where
@@ -175,9 +171,7 @@ where
         let mut keys = self.keys.lock();
         let mut inner = self.inner.lock();
 
-        let now = Instant::now();
-        if now >= inner.next_sweep {
-            inner.next_sweep = now + SWEEP_INTERVAL;
+        if inner.sweep_is_due() {
             inner.sweep(&mut keys);
         }
 
@@ -200,8 +194,8 @@ where
 {
     config: Arc<ConnectionManagerConfig>,
     connections: HashMap<Token, ConnectionManager<C, R>>,
-    /// The first checkout from this time on will look for unused keys.
-    next_sweep: Instant,
+    /// When the pool last looked for unused keys, or was created.
+    last_sweep: Instant,
 }
 
 impl<C, R> PoolInner<C, R>
@@ -213,8 +207,14 @@ where
         Self {
             config: Arc::new(config),
             connections: HashMap::new(),
-            next_sweep: Instant::now() + SWEEP_INTERVAL,
+            last_sweep: Instant::now(),
         }
+    }
+
+    fn sweep_is_due(&self) -> bool {
+        self.config
+            .sweep_interval
+            .is_some_and(|interval| self.last_sweep.elapsed() >= interval)
     }
 
     /// Forget the keys which are not in use, along with their managers.
@@ -222,6 +222,7 @@ where
     where
         K: Eq + std::hash::Hash,
     {
+        self.last_sweep = Instant::now();
         let before = self.connections.len();
         self.connections.retain(|_, manager| !manager.prune());
         keys.retain(|token| self.connections.contains_key(&token));
@@ -456,6 +457,8 @@ where
 
 #[cfg(all(test, feature = "mock"))]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::client::conn::protocol::mock::{MockRequest, MockSender};
     use crate::client::conn::transport::mock::MockTransport;
@@ -556,21 +559,33 @@ mod tests {
         assert_eq!(len(&pool), 0);
     }
 
-    #[tokio::test]
-    async fn checkout_sweeps_when_due() {
-        let pool = pool(None);
+    /// Check out "b" after the connection to "a" has closed, and count the keys.
+    async fn len_after_next_checkout(sweep_interval: Option<Duration>) -> usize {
+        let pool = Pool::new(ConnectionManagerConfig {
+            sweep_interval,
+            ..Default::default()
+        });
         let conn = connect(&pool, "a").await;
         conn.close();
         drop(conn);
         settle().await;
 
-        let conn = connect(&pool, "b").await;
-        assert_eq!(len(&pool), 2, "not due yet");
+        let _conn = connect(&pool, "b").await;
+        len(&pool)
+    }
 
-        pool.inner.lock().next_sweep = Instant::now();
-        let _other = connect(&pool, "c").await;
-        assert_eq!(len(&pool), 2, "only the unused key is forgotten");
-        assert!(pool.inner.lock().next_sweep > Instant::now());
-        drop(conn);
+    #[tokio::test]
+    async fn checkout_sweeps_when_due() {
+        assert_eq!(len_after_next_checkout(Some(Duration::ZERO)).await, 1);
+    }
+
+    #[tokio::test]
+    async fn checkout_does_not_sweep_early() {
+        assert_eq!(len_after_next_checkout(Some(Duration::MAX)).await, 2);
+    }
+
+    #[tokio::test]
+    async fn checkout_does_not_sweep_without_an_interval() {
+        assert_eq!(len_after_next_checkout(None).await, 2);
     }
 }
