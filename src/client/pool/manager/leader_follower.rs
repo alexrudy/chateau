@@ -879,6 +879,25 @@ mod unreusable_connection {
 
         assert!(manager.inner.lock().line.is_empty());
     }
+
+    #[tokio::test]
+    async fn manager_is_in_use_until_its_connection_is_done() {
+        let mut manager = ConnectionManager::<Exclusive, MockRequest>::new(config(false));
+        let transport = crate::client::conn::transport::mock::MockTransport::single();
+        let checkout = manager.checkout(Connector::new(transport, ExclusiveProtocol, MockRequest));
+        let conn = finish(checkout).await.unwrap();
+
+        assert!(manager.inner.lock().idle.is_empty());
+        assert!(!manager.prune(), "the connection may still be returned");
+
+        conn.0.close();
+        drop(conn);
+        // Dropping spawns a task which decides whether to return it.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(manager.prune());
+    }
 }
 
 /// Interaction with `max_connecting_per_host`.

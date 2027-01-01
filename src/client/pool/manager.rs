@@ -109,6 +109,18 @@ where
     {
         InnerConnectionManager::checkout(&mut self.inner.lock(), connector)
     }
+
+    /// Drop idle connections which have expired or closed, and return `true`
+    /// if that leaves nothing worth keeping this manager for.
+    ///
+    /// Checkouts, and connections which will come back here, refer to their
+    /// manager. While there are any, it is in use, and is left alone.
+    pub(super) fn prune(&mut self) -> bool {
+        self.inner.get_mut().is_some_and(|inner| {
+            inner.idle.prune(inner.config.idle_timeout);
+            inner.idle.is_empty()
+        })
+    }
 }
 
 /// A checkout's place in line to establish a shared connection.
