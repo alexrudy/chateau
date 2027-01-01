@@ -50,6 +50,7 @@ jobs:
         features:
           - ""
           - tls-ring
+          - mock,metrics,tls-ring
     continue-on-error: ${{ contains(fromJSON('["stable", "nightly", "beta"]'), matrix.toolchain) }}
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
