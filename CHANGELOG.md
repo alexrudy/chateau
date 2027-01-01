@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.8](https://github.com/alexrudy/chateau/compare/v0.5.7...v0.5.8) - 2027-01-01
+
+### Added
+
+- *(server)* Emit connection metrics
+- *(client)* Make the pool's sweep interval configurable
+- *(client)* Emit connection pool metrics
+
+### Fixed
+
+- *(client)* Forget pool keys which are no longer in use
+
 ## [0.5.7](https://github.com/alexrudy/chateau/compare/v0.5.6...v0.5.7) - 2026-12-31
 
 ### Fixed
@@ -15,18 +27,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.5.6](https://github.com/alexrudy/chateau/compare/v0.5.5...v0.5.6) - 2026-12-30
 
+### Common
+
+- Support systemd binding (bind-addr feature)
+- Support for generalized bind listening (bind-addr feature)
+- Support for a bind address format like caddy's (bind-addr feature)
+
 ### Other
 
-- Merge pull request #146 from alexrudy/dependabot/cargo/libc-0.2.192
-- Merge pull request #147 from alexrudy/dependabot/cargo/tokio-1.55.0
 - *(deps)* Bump thiserror from 2.0.21 to 2.0.24
 - *(deps)* Bump tokio from 1.54.2 to 1.55.0
 - *(deps)* Bump libc from 0.2.191 to 0.2.192
 - Bump pinned stable Rust to 1.101
-- Support systemd binding
-- Support for generalized bind listening
-- Move bind into a bind-addr feature
-- Support for a bind address format like caddy's
 
 ## [0.5.5](https://github.com/alexrudy/chateau/compare/v0.5.4...v0.5.5) - 2026-12-26
 
