@@ -74,10 +74,9 @@ impl PoolMetrics {
         let gauge = self
             .label()
             .map(|pool| ::metrics::gauge!(crate::metrics::POOL_IDLE_CONNECTIONS, "pool" => pool));
-        if let Some(gauge) = &gauge {
-            gauge.increment(1.0);
+        IdleGuard {
+            _guard: gauge.map(crate::metrics::GaugeGuard::new),
         }
-        IdleGuard { gauge }
     }
 }
 
@@ -101,22 +100,10 @@ impl PoolMetrics {
 }
 
 /// Counts a connection as idle until dropped.
-///
-/// It keeps the gauge it incremented, so that the same one is decremented even if the
-/// recorder or the settings change in the meantime.
 #[derive(Debug)]
 pub(super) struct IdleGuard {
     #[cfg(feature = "metrics")]
-    gauge: Option<::metrics::Gauge>,
-}
-
-#[cfg(feature = "metrics")]
-impl Drop for IdleGuard {
-    fn drop(&mut self) {
-        if let Some(gauge) = &self.gauge {
-            gauge.decrement(1.0);
-        }
-    }
+    _guard: Option<crate::metrics::GaugeGuard>,
 }
 
 /// Records how one checkout ends. Dropping it unfinished records a cancellation.
