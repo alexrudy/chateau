@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.8](https://github.com/alexrudy/chateau/compare/v0.5.7...v0.5.8) - 2027-01-01
+
+### Added
+
+- *(server)* Emit connection metrics
+- *(client)* Make the pool's sweep interval configurable
+- *(client)* Emit connection pool metrics
+
+### Fixed
+
+- *(client)* Forget pool keys which are no longer in use
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into feat/pool-metrics
+- Revert "ci: Run the tests with the mock and metrics features"
+- Test each toolchain, and all features
+- Run the tests with the mock and metrics features
+
 ## [0.5.7](https://github.com/alexrudy/chateau/compare/v0.5.6...v0.5.7) - 2026-12-31
 
 ### Fixed
