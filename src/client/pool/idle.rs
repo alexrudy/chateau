@@ -7,18 +7,21 @@ use std::{
 use tracing::trace;
 
 use super::PoolableConnection;
+use super::metrics::{IdleGuard, PoolMetrics};
 
 #[derive(Debug)]
 struct Idle<T> {
     at: Instant,
     inner: T,
+    _guard: IdleGuard,
 }
 
 impl<T> Idle<T> {
-    fn new(inner: T) -> Self {
+    fn new(inner: T, guard: IdleGuard) -> Self {
         Self {
             at: Instant::now(),
             inner,
+            _guard: guard,
         }
     }
 }
@@ -26,22 +29,30 @@ impl<T> Idle<T> {
 #[derive(Debug)]
 pub(super) struct IdleConnections<T, B> {
     inner: VecDeque<Idle<T>>,
+    metrics: PoolMetrics,
     _marker: PhantomData<fn(B)>,
 }
 
 impl<T, B> Default for IdleConnections<T, B> {
     fn default() -> Self {
-        Self {
-            inner: VecDeque::new(),
-            _marker: PhantomData,
-        }
+        Self::new(PoolMetrics::default())
     }
 }
 
 impl<T, B> IdleConnections<T, B> {
+    pub(super) fn new(metrics: PoolMetrics) -> Self {
+        Self {
+            inner: VecDeque::new(),
+            metrics,
+            _marker: PhantomData,
+        }
+    }
+
     pub(super) fn push(&mut self, inner: T, max_idle: Option<usize>) {
-        self.inner.push_front(Idle::new(inner));
+        self.inner.push_front(Idle::new(inner, self.metrics.idle()));
         if let Some(max_idle) = max_idle {
+            self.metrics
+                .discarded("over_limit", self.len().saturating_sub(max_idle));
             self.inner.truncate(max_idle);
         }
     }
@@ -67,6 +78,8 @@ impl<T, B> IdleConnections<T, B> {
             while let Some(entry) = self.inner.pop_front() {
                 if exipred.map(|expired| entry.at < expired).unwrap_or(false) {
                     trace!("found expired connection");
+                    // The rest have been idle for longer, so they are cleared below.
+                    self.metrics.discarded("expired", 1 + self.len());
                     empty = true;
                     break;
                 }
@@ -77,6 +90,7 @@ impl<T, B> IdleConnections<T, B> {
                     break;
                 } else {
                     trace!("found closed connection");
+                    self.metrics.discarded("closed", 1);
                 }
             }
 
@@ -113,7 +127,7 @@ mod test {
     #[test]
     fn verify_idle() {
         let conn = MockSender::single();
-        let idle = Idle::new(conn);
+        let idle = Idle::new(conn, PoolMetrics::default().idle());
 
         let dbg = format!("{idle:?}");
         assert!(dbg.starts_with("Idle { at: Instant {"));

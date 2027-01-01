@@ -29,6 +29,7 @@ mod idle;
 mod key;
 mod lock;
 pub mod manager;
+mod metrics;
 pub(super) mod service;
 
 use crate::BoxError;
