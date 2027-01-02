@@ -50,6 +50,7 @@ jobs:
         flags:
           - ""
           - --features=tls-ring
+          - --features=tls-aws-lc
           - --all-features
     continue-on-error: ${{ contains(fromJSON('["stable", "nightly", "beta"]'), matrix.toolchain) }}
     env:
