@@ -5,8 +5,8 @@ msrv := `awk -F'"' '/^rust-version/{print $2}' Cargo.toml`
 pinned-stable := `awk -F'"' '/^channel/{print $2}' rust-toolchain.toml`
 rust := env("RUSTUP_TOOLCHAIN", pinned-stable)
 build := `cargo metadata --format-version=1 --no-deps | jq -r '.build_directory'`
-feature-set := "mock,tls-ring,server,client,duplex,codec,metrics"
-extended-features := "mock,tls,tls-ring,server,client,duplex,codec,metrics"
+feature-set := "mock,tls-aws-lc,server,client,duplex,codec,metrics"
+extended-features := "mock,tls,tls-aws-lc,server,client,duplex,codec,metrics"
 
 # Run all checks
 all: fmt check-all deny clippy examples docs test machete udeps msrv
@@ -21,14 +21,14 @@ udeps-one:
 
 # [private]
 udeps-client:
-    CARGO_BUILD_DIR="{{build}}udeps" CARGO_TARGET_DIR="target/udeps" cargo +{{ nightly }} udeps --features client,tls,tls-ring,mock,codec,duplex
-    CARGO_BUILD_DIR="{{build}}udeps" CARGO_TARGET_DIR="target/udeps" cargo +{{ nightly }} udeps --features client,tls,tls-ring
+    CARGO_BUILD_DIR="{{build}}udeps" CARGO_TARGET_DIR="target/udeps" cargo +{{ nightly }} udeps --features client,tls,tls-aws-lc,mock,codec,duplex
+    CARGO_BUILD_DIR="{{build}}udeps" CARGO_TARGET_DIR="target/udeps" cargo +{{ nightly }} udeps --features client,tls,tls-aws-lc
     CARGO_BUILD_DIR="{{build}}udeps" CARGO_TARGET_DIR="target/udeps" cargo +{{ nightly }} udeps --features client,codec
     CARGO_BUILD_DIR="{{build}}udeps" CARGO_TARGET_DIR="target/udeps" cargo +{{ nightly }} udeps --features client,duplex
 
 udeps-server:
-    CARGO_BUILD_DIR="{{build}}udeps" CARGO_TARGET_DIR="target/udeps" cargo +{{ nightly }} udeps --features server,tls,tls-ring,mock,codec,duplex
-    CARGO_BUILD_DIR="{{build}}udeps" CARGO_TARGET_DIR="target/udeps" cargo +{{ nightly }} udeps --features server,tls,tls-ring
+    CARGO_BUILD_DIR="{{build}}udeps" CARGO_TARGET_DIR="target/udeps" cargo +{{ nightly }} udeps --features server,tls,tls-aws-lc,mock,codec,duplex
+    CARGO_BUILD_DIR="{{build}}udeps" CARGO_TARGET_DIR="target/udeps" cargo +{{ nightly }} udeps --features server,tls,tls-aws-lc
     CARGO_BUILD_DIR="{{build}}udeps" CARGO_TARGET_DIR="target/udeps" cargo +{{ nightly }} udeps --features server,codec
     CARGO_BUILD_DIR="{{build}}udeps" CARGO_TARGET_DIR="target/udeps" cargo +{{ nightly }} udeps --features server,duplex
 
@@ -57,7 +57,7 @@ check-hack-each:
 
 [private]
 check-hack-powerset:
-    cargo +{{ rust }} hack check {{ cargo-hack-args }} --feature-powerset --skip docs,tls-aws-lc
+    cargo +{{ rust }} hack check {{ cargo-hack-args }} --feature-powerset --skip docs,tls-ring
 
 [private]
 check-hack-tests: (check-hack-targets "tests")
