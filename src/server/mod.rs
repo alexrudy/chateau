@@ -86,7 +86,9 @@ mod metrics;
 /// The server also supports graceful shutdown. Provide a future which will
 /// resolve when the server should shut down to [`Server::with_graceful_shutdown`]
 /// to enable this behavior. In graceful shutdown mode, individual connections
-/// will have an opportunity to finish processing before the server stops.
+/// will have an opportunity to finish processing before the server stops. The
+/// acceptor is dropped as soon as the signal resolves, so that new clients are
+/// refused while the open connections finish.
 ///
 /// The generic parameters can be a bit tricky. They are as follows:
 ///
@@ -197,10 +199,16 @@ where
 
     fn into_future(self) -> Self::IntoFuture {
         Serving {
-            server: self,
+            server: Server {
+                acceptor: Some(self.acceptor),
+                protocol: self.protocol,
+                make_service: self.make_service,
+                executor: self.executor,
+                accept_policy: self.accept_policy,
+                request: self.request,
+            },
             state: State::Preparing,
             span: tracing::debug_span!("accept"),
-            closed: false,
         }
     }
 }
@@ -214,14 +222,13 @@ where
     S: MakeServiceRef<A::Connection, R>,
     A: Accept,
 {
-    server: Server<A, P, S, R, E>,
+    /// The acceptor is `None` once the server has stopped accepting connections.
+    server: Server<Option<A>, P, S, R, E>,
 
     span: tracing::Span,
 
     #[pin]
     state: State<A::Connection, S::Future>,
-
-    closed: bool,
 }
 
 #[derive(Debug)]
@@ -259,7 +266,7 @@ where
 
         match me.state.as_mut().project() {
             StateProj::Preparing | StateProj::Accepting | StateProj::Backoff { .. }
-                if *me.closed =>
+                if me.server.acceptor.is_none() =>
             {
                 return Poll::Pending;
             }
@@ -275,10 +282,12 @@ where
                 ready!(me.span.in_scope(|| sleep.poll(cx)));
                 me.state.set(State::Accepting);
             }
-            StateProj::Accepting => match ready!(
-                me.span
-                    .in_scope(|| Pin::new(&mut me.server.acceptor).poll_accept(cx))
-            ) {
+            StateProj::Accepting => match ready!(me.span.in_scope(|| {
+                match me.server.acceptor.as_mut() {
+                    Some(acceptor) => Pin::new(acceptor).poll_accept(cx),
+                    None => Poll::Pending,
+                }
+            })) {
                 Ok(stream) => {
                     me.server.accept_policy.on_success();
                     let future = me.server.make_service.make_service_ref(&stream);
@@ -493,7 +502,7 @@ where
         loop {
             // Check the shutdown signal before accepting a connection. The signal
             // must not be polled again once it has resolved.
-            if !*this.server.as_mut().project().closed && this.signal.as_mut().poll(cx).is_ready() {
+            if this.server.server.acceptor.is_some() && this.signal.as_mut().poll(cx).is_ready() {
                 debug!("received shutdown signal");
                 // tells connections to start shutting down
                 this.shutdown.send();
@@ -501,14 +510,14 @@ where
                 // start the shutdown timer
                 this.timeout.as_mut().start();
 
-                // stops accepting new connections
-                *this.server.as_mut().project().closed = true;
+                // stops accepting new connections, and closes the listener
+                drop(this.server.as_mut().project().server.acceptor.take());
             }
 
             // Close our copy of the connection sender once no more connections
             // can be spawned.
             let server = this.server.as_ref().get_ref();
-            if server.closed && !matches!(server.state, State::Making { .. }) {
+            if server.server.acceptor.is_none() && !matches!(server.state, State::Making { .. }) {
                 this.connection.send();
             }
 
