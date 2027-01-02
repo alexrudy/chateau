@@ -38,6 +38,10 @@ pub trait Connection {
 }
 
 /// An async generator of new connections
+///
+/// Dropping an acceptor should close it, so that clients can no longer connect. A
+/// server drops its acceptor when a graceful shutdown starts, while it waits for
+/// open connections to finish.
 pub trait Accept {
     /// The connection type for this acceptor
     type Connection: Unpin + 'static;

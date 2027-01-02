@@ -19,6 +19,7 @@ use chateau::server::{
     Accept, AcceptAction, AcceptPolicy, Connection, DefaultAcceptPolicy, Protocol, Server,
     ServerError,
 };
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::advance;
 use tower::Service;
@@ -847,10 +848,8 @@ fn graceful_stops_accepting_once_signalled() {
     let open = h.dialer.connect();
     assert!(server.poll().is_pending());
 
-    trigger.send(()).unwrap();
-    assert!(server.poll().is_pending());
-
     let late = h.dialer.connect();
+    trigger.send(()).unwrap();
     assert!(server.poll().is_pending());
     assert!(!late.is_served());
     assert_eq!(h.executor.running(), 1);
@@ -862,14 +861,30 @@ fn graceful_stops_accepting_once_signalled() {
 }
 
 #[test]
+fn graceful_drops_the_acceptor_once_signalled() {
+    let (h, trigger, mut server) = graceful();
+    let open = h.dialer.connect();
+    assert!(server.poll().is_pending());
+    assert!(!h.dialer.acceptor_dropped());
+
+    trigger.send(()).unwrap();
+    assert!(server.poll().is_pending());
+    assert!(h.dialer.acceptor_dropped());
+    assert!(!open.is_dropped());
+
+    open.finish();
+    h.executor.run();
+    assert_ok(server.poll());
+}
+
+#[test]
 fn graceful_ignores_accept_errors_once_signalled() {
     let (h, trigger, mut server) = graceful();
     let open = h.dialer.connect();
     assert!(server.poll().is_pending());
-    trigger.send(()).unwrap();
-    assert!(server.poll().is_pending());
 
     h.dialer.fail_accept();
+    trigger.send(()).unwrap();
     assert!(server.poll().is_pending());
 
     open.finish();
@@ -884,10 +899,10 @@ fn graceful_serves_a_connection_whose_service_is_still_being_made() {
     let connection = h.dialer.connect();
     assert!(server.poll().is_pending());
 
+    let late = h.dialer.connect();
     trigger.send(()).unwrap();
     assert!(server.poll().is_pending());
     assert!(!connection.is_served());
-    let late = h.dialer.connect();
 
     let wakes = server.wakes();
     h.make.update(|make| make.hold_make = false);
@@ -983,6 +998,63 @@ async fn graceful_shutdown_on_tokio_waits_for_open_connections() {
 
     connection.finish();
     server.await.unwrap().unwrap();
+}
+
+/// Serves connections which never finish, and reports each one.
+struct HoldProtocol(mpsc::UnboundedSender<()>);
+
+impl<S, IO: 'static> Protocol<S, IO, ()> for HoldProtocol {
+    type Response = ();
+    type Error = io::Error;
+    type Connection = HeldConnection<IO>;
+
+    fn serve_connection(&self, stream: IO, _service: S) -> HeldConnection<IO> {
+        self.0.send(()).unwrap();
+        HeldConnection { _stream: stream }
+    }
+}
+
+struct HeldConnection<IO> {
+    _stream: IO,
+}
+
+impl<IO> Future for HeldConnection<IO> {
+    type Output = io::Result<()>;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Pending
+    }
+}
+
+impl<IO> Connection for HeldConnection<IO> {
+    fn graceful_shutdown(self: Pin<&mut Self>) {}
+}
+
+#[tokio::test]
+async fn graceful_shutdown_refuses_new_tcp_connections() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (served_tx, mut served) = mpsc::unbounded_channel();
+    let (trigger, signal) = signal();
+    let server = Server::builder::<()>()
+        .with_acceptor(listener)
+        .with_protocol(HoldProtocol(served_tx))
+        .with_shared_service(tower::service_fn(|()| ready(Ok::<_, Infallible>(()))))
+        .with_tokio()
+        .with_graceful_shutdown(signal);
+    let server = tokio::spawn(server.into_future());
+
+    let _open = TcpStream::connect(address).await.unwrap();
+    served.recv().await.unwrap();
+
+    trigger.send(()).unwrap();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!server.is_finished());
+
+    let error = TcpStream::connect(address).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
 }
 
 // ---------------------------------------------------------------------------
