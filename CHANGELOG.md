@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.9](https://github.com/alexrudy/chateau/compare/v0.5.8...v0.5.9) - 2027-01-02
+
+### Fixed
+
+- *(server)* Close the acceptor when graceful shutdown starts
+
 ## [0.5.8](https://github.com/alexrudy/chateau/compare/v0.5.7...v0.5.8) - 2027-01-01
 
 ### Added
