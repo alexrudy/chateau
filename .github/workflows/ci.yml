@@ -182,3 +182,23 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+
+  # The one check which the ruleset for `main` requires. The matrix jobs have toolchain
+  # versions in their names, so requiring them directly would break at each version bump.
+  # A new job must be added to `needs` to be required.
+  passed:
+    name: CI passed
+    runs-on: ubuntu-latest
+    needs: [versions, test, fmt, clippy, docs, security]
+    # Without this, a failed dependency would skip this job, and GitHub counts a skipped
+    # check as passing.
+    if: ${{ always() }}
+    permissions: {}
+    steps:
+      # Failures allowed by `continue-on-error` are reported as successes here.
+      - name: Check that every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS" > /dev/null
